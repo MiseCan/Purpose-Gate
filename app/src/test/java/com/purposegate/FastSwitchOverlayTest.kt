@@ -46,7 +46,7 @@ class FastSwitchOverlayTest {
             .setKeyguardLocked(false)
         PurposeGateStore.setSelectedPackages(service, setOf(TARGET))
         PurposeGateStore.setModes(service, setOf(PurposeGateStore.MODE_PURPOSE))
-        PurposeGateStore.setGlobalFocusRule(service, AppFocusRule(sessionRetentionSeconds = 30))
+        PurposeGateStore.setGlobalFocusRule(service, AppFocusRule(sessionRetentionSeconds = 30.0, entryPromptDelaySeconds = 0.0))
     }
 
     @After fun tearDown() {
@@ -163,6 +163,37 @@ class FastSwitchOverlayTest {
 
         assertEquals(TARGET, owner.value)
         assertEquals("PurposePrompt", state.value?.javaClass?.simpleName)
+    }
+
+    @Test fun defaultEntryPromptAppearsAfterSixtySeconds() {
+        PurposeGateStore.setGlobalFocusRule(service, AppFocusRule())
+        showWindow(TARGET)
+        queueEntry(TARGET)
+        change().run()
+
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.idleFor(Duration.ofMillis(59_999))
+        assertNoOverlay()
+        looper.idleFor(Duration.ofMillis(1))
+        assertEquals(TARGET, owner.value)
+        assertEquals("PurposePrompt", state.value?.javaClass?.simpleName)
+    }
+
+    @Test fun leavingBeforeAppSpecificDelayCancelsPrompt() {
+        PurposeGateStore.setFocusRule(service, TARGET, AppFocusRule(entryPromptDelaySeconds = 1.5))
+        showWindow(TARGET)
+        queueEntry(TARGET)
+        change().run()
+        assertNoOverlay()
+
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.idleFor(Duration.ofMillis(1_499))
+        assertNoOverlay()
+        shadowOf(service).setWindows(listOf(newWindow(OTHER, id = 43, layer = 10)))
+        call("reconcileForegroundWindow")
+        assertNull(field("entryPromptAt").get(service))
+        looper.idleFor(Duration.ofSeconds(2))
+        assertNoOverlay()
     }
 
     @Test fun aPreviouslyFocusedCandidateCannotBlockANewFocusedDestination() {

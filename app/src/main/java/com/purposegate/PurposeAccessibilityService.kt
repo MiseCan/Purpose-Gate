@@ -31,7 +31,9 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
@@ -46,26 +48,30 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal const val TIMEOUT_EXTENSION_MINUTES = 3
+internal const val MAX_TIMEOUT_EXTENSIONS = 3
 
 private sealed interface OverlayState {
-    data class TimerPrompt(val appName: String) : OverlayState
+    sealed interface EntryPrompt : OverlayState { val prompt: EntryPromptState }
+    data class TimerPrompt(val appName: String, override val prompt: EntryPromptState) : EntryPrompt
     data class TimerRunning(val remainingSeconds: Long) : OverlayState
     data class TimerFinished(
         val minutes: Int,
         val timeoutCount: Int,
         val continueAtElapsedRealtime: Long,
-        val purpose: String? = null
+        val purpose: String? = null,
+        val closeOnlyExpiresAt: Long? = null
     ) : OverlayState
-    data class PurposePrompt(val appName: String) : OverlayState
-    data class CombinedPrompt(val appName: String) : OverlayState
+    data class PurposePrompt(val appName: String, override val prompt: EntryPromptState) : EntryPrompt
+    data class CombinedPrompt(val appName: String, override val prompt: EntryPromptState) : EntryPrompt
     data class CombinedBar(val purpose: String, val remainingSeconds: Long) : OverlayState
     data class PurposeBar(val purpose: String) : OverlayState
     data object RunningBar : OverlayState
-    data class FocusBlocked(val title: String, val body: String) : OverlayState
 }
 
 /** Include the owner so visually identical prompts from different apps cannot share callbacks. */
@@ -78,16 +84,15 @@ private data class OverlayUiTarget(val state: OverlayState?, val owner: String?)
         }
 }
 
-private enum class OverlayKind {
-    TIMER_PROMPT,
+private enum class OverlayKind(val isPrompt: Boolean = false) {
+    TIMER_PROMPT(isPrompt = true),
     TIMER_RUNNING,
-    TIMER_FINISHED,
-    PURPOSE_PROMPT,
-    COMBINED_PROMPT,
+    TIMER_FINISHED(isPrompt = true),
+    PURPOSE_PROMPT(isPrompt = true),
+    COMBINED_PROMPT(isPrompt = true),
     COMBINED_BAR,
     PURPOSE_BAR,
     RUNNING_BAR,
-    FOCUS_BLOCKED
 }
 
 /** 离开目标应用时保存下来的现场，只在该应用设定的保留期限内用来恢复。 */
@@ -101,7 +106,9 @@ private data class PausedSession(
     val savedAtElapsedRealtime: Long,
     val expiresAtElapsedRealtime: Long,
     val windowX: Int = 0,
-    val windowY: Int = 0
+    val windowY: Int = 0,
+    val usageSession: UsageSessionId? = null,
+    val liveTimerDismissed: Boolean = false
 )
 
 private fun OverlayState.kind(): OverlayKind = when (this) {
@@ -113,7 +120,6 @@ private fun OverlayState.kind(): OverlayKind = when (this) {
     is OverlayState.CombinedBar -> OverlayKind.COMBINED_BAR
     is OverlayState.PurposeBar -> OverlayKind.PURPOSE_BAR
     OverlayState.RunningBar -> OverlayKind.RUNNING_BAR
-    is OverlayState.FocusBlocked -> OverlayKind.FOCUS_BLOCKED
 }
 
 /**
@@ -155,6 +161,11 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         // 桌面/多任务事件是“已经切出应用”的强信号，用很短的去抖尽快收起弹窗。
         private const val SWITCHER_DEBOUNCE_MS = 200L
         private const val FOREGROUND_RECHECK_MS = 200L
+        private const val ACTIVE_FOREGROUND_POLL_MS = 1_000L
+        private const val IDLE_FOREGROUND_POLL_MS = 5_000L
+        private const val STABLE_WINDOW_REFRESH_MS = 15_000L
+        private const val LOCKED_SCREEN_RECHECK_MS = 15_000L
+        private const val FOCUS_USAGE_SAVE_INTERVAL_MS = 10_000L
         private const val UNKNOWN_FOREGROUND_BAR_TIMEOUT_MS = 2_000L
         // 新窗口出现后的一小段时间内，它上面还没拿到焦点的窗口算“切换中”。
         private const val SWITCH_SETTLE_MS = 2_000L
@@ -203,26 +214,24 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private val serviceHandler = Handler(Looper.getMainLooper())
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    private val dailyActivity = DailyActivityTracker(this)
+    private val screenBreak = ScreenBreakTracker(this)
     private val windowManager by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
     private val screenWidthPx by lazy { resources.displayMetrics.widthPixels }
     private val screenHeightPx by lazy { resources.displayMetrics.heightPixels }
     private var overlayView: View? = null
     private var overlayLayoutParams: WindowManager.LayoutParams? = null
     private var overlayIsFullScreen = true
-    private var notificationUsageJob: Job? = null
-    private var notificationUsageRefreshRequested = false
-    private var notificationUsageMinute = Long.MIN_VALUE
-    private var notificationUsageDay: java.time.LocalDate? = null
-    private var notificationUsageByPackage: Map<String, Long>? = null
-    private var notificationAppLabel: String? = null
-    private var lastNotificationTitle: String? = null
+    private var liveTimerPostingId = 0
+    private var activeLiveTimerPosting: Int? = null
+    private var liveTimerDismissed = false
+    private var timerEndsAt = 0L
     private var currentPackage: String? = null
     // Independent of overlay state: a temporary loss of window visibility is not another open.
-    private var statsForegroundPackage: String? = null
+    private var usageSession: UsageSessionId? = null
         set(value) {
             if (field == value) return
             field = value
-            notificationAppLabel = null
         }
     /** 已去抖、等待复核的进入候选；只影响弹窗时机，不参与会话归属。 */
     private var pendingPackage: String? = null
@@ -236,81 +245,142 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private var lastEventTime = Long.MIN_VALUE
     /** 本次前台访问里已经处理过的目标应用，用来避免同一个应用反复弹窗。 */
     private var handledPackage: String? = null
+    private var entryPromptAt: Long? = null
+    private val entryPromptWakeup = Runnable { enforceCurrentFocusRule() }
     /** 按包名保存的限时会话，离开目标应用后回到同一个应用时用来恢复。 */
     private val sessions = mutableMapOf<String, PausedSession>()
     /** 正在显示的悬浮窗即当前会话的唯一归属。 */
     private val activeSessionOwnerPackage: String?
         get() = overlayOwnerPackage
     private var barForegroundUnknownSince: Long? = null
-    private val visitPolicy = VisitPolicy()
     private var visitPermitted = false
     private var lastUsageMark = SystemClock.elapsedRealtime()
     private var rulesRevision by mutableStateOf(0)
-    private var blockedRemainingSeconds by mutableStateOf(0L)
     private var defaultHomePackage: String? = null
     /** 窗口 id → 包名。窗口活着时包名不会变，事件与根节点各补一次即可。 */
     private val windowPackages = mutableMapOf<Int, String?>()
     /** 窗口 id → 首次出现在窗口列表里的时间，用来识别正在进行的切换。 */
     private val windowFirstSeen = mutableMapOf<Int, Long>()
 
-    /** [screenOn] 只给息屏结算用：广播到达时 isInteractive 可能已经是 false。 */
-    private fun accountFocusUsage(screenOn: Boolean = isScreenOnNow()) {
+    private fun accountFocusUsage(
+        screenUsable: Boolean = isScreenOnNow() && !isDeviceLocked(),
+        minimumElapsedMs: Long = 0L
+    ) {
         val now = SystemClock.elapsedRealtime()
         val elapsed = (now - lastUsageMark).coerceAtLeast(0L)
+        val pkg = currentPackage
+        // A permitted visit already belongs to a managed app. Flush it even when its rule was just disabled.
+        val canCount = pkg != null && pkg != rehearsalPackage && visitPermitted && screenUsable &&
+            (state == null || !overlayIsFullScreen)
+        if (canCount && elapsed < minimumElapsedMs) return
         lastUsageMark = now
-        val pkg = currentPackage ?: return
-        if (visitPermitted && screenOn && !isDeviceLocked() &&
-            (state == null || !overlayIsFullScreen) && pkg in PurposeGateStore.selectedPackages(this)) {
-            PurposeGateStore.addFocusUsage(this, pkg, elapsed)
+        if (pkg != null && canCount && elapsed > 0L) {
+            PurposeGateStore.addFocusUsage(this, pkg, elapsed, usageSession, extended = timerTimeoutCount > 0)
         }
     }
 
     private fun isDeviceLocked(): Boolean =
         (getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager).isKeyguardLocked
 
+    private var monitoredRehearsal: RehearsalRun? = null
+    private val rehearsalPackage get() = monitoredRehearsal?.packageName
+    private var rehearsalObserver: Job? = null
+
+    private fun syncRehearsal() {
+        val run = FlowRehearsal.state.value.active
+        if (run != null && SystemClock.elapsedRealtime() >= run.expiresAt) {
+            FlowRehearsal.finish(this, "演练已超过 5 分钟，自动结束")
+        }
+        val wanted = FlowRehearsal.state.value.active
+        if (wanted === monitoredRehearsal) return
+        rehearsalPackage?.let { old ->
+            sessions.remove(old)
+            if (overlayOwnerPackage == old) clearOverlay()
+            if (currentPackage == old) {
+                cancelForegroundTracking()
+                currentPackage = null
+                handledPackage = null
+                usageSession = null
+                visitPermitted = false
+            }
+            scheduleSessionSweep()
+        }
+        monitoredRehearsal = wanted
+    }
+
+    private fun isManaged(pkg: String) =
+        PurposeGateStore.appControlEnabled(this) &&
+            (rehearsalPackage == pkg || PurposeGateStore.isSelectedPackage(this, pkg))
+
+    private fun effectiveRule(pkg: String) =
+        if (rehearsalPackage == pkg) FlowRehearsal.rule else PurposeGateStore.focusRule(this, pkg)
+
+    private fun effectiveModes(pkg: String) =
+        if (rehearsalPackage == pkg) setOf(PurposeGateStore.MODE_TIMER) else PurposeGateStore.modes(this)
+
+    private fun recordRehearsal(pkg: String, check: RehearsalCheck, passed: Boolean, detail: String) {
+        if (rehearsalPackage == pkg) FlowRehearsal.record(pkg, check, passed, detail)
+    }
+
+    private fun needsForegroundWindows(): Boolean = pendingPackage != null || activeSessionOwnerPackage != null ||
+        entryPromptAt != null || visitPermitted || rehearsalPackage != null ||
+        PurposeGateStore.dailyActivitySettings(this).enabled ||
+        (PurposeGateStore.appControlEnabled(this) && PurposeGateStore.hasSelectedPackages(this))
+
+    private var lastWindowObservationAt = 0L
     private val focusPolicyTick = object : Runnable {
         override fun run() {
-            reconcileForegroundWindow()
-            accountFocusUsage()
+            if (!isScreenOnNow()) {
+                onScreenOff()
+                return
+            }
+            syncRehearsal()
+            if (isDeviceLocked()) {
+                if (currentPackage != null || pendingPackage != null) onScreenOff()
+                else screenBreak.observe(false)
+                serviceHandler.postDelayed(this, LOCKED_SCREEN_RECHECK_MS)
+                return
+            }
+            val switchingOrGuarded = pendingPackage != null || currentPackage == null ||
+                activeSessionOwnerPackage != null || entryPromptAt != null || visitPermitted || rehearsalPackage != null
+            if (needsForegroundWindows() && (switchingOrGuarded ||
+                    SystemClock.elapsedRealtime() - lastWindowObservationAt >= STABLE_WINDOW_REFRESH_MS)) {
+                reconcileForegroundWindow()
+            }
+            accountFocusUsage(screenUsable = true, minimumElapsedMs = FOCUS_USAGE_SAVE_INTERVAL_MS)
             enforceCurrentFocusRule()
-            updateOngoingNotification()
-            serviceHandler.postDelayed(this, 1000L)
+            updateDailyActivity()
+            screenBreak.observe(true)
+
+            val active = pendingPackage != null || activeSessionOwnerPackage != null ||
+                entryPromptAt != null || visitPermitted || rehearsalPackage != null
+            serviceHandler.postDelayed(this, if (active) ACTIVE_FOREGROUND_POLL_MS else IDLE_FOREGROUND_POLL_MS)
         }
+    }
+
+    private fun updateDailyActivity() {
+        val screenPaused = !isScreenOnNow() || isDeviceLocked()
+        val pkg = currentPackage?.takeIf {
+            pendingPackage == null && !isSwitcherPackage(it) && it != packageNameForService() &&
+                it != rehearsalPackage && !screenPaused
+        }
+        if (pkg != null && screenBreak.onScreenOn()) dailyActivity.finishAfterRest()
+        val operable = pkg != null && (!isManaged(pkg) || visitPermitted) &&
+            !(overlayView != null && overlayIsFullScreen)
+        if (dailyActivity.observe(pkg, operable, screenPaused = screenPaused) && !screenPaused) screenBreak.flush()
     }
 
     private fun enforceCurrentFocusRule() {
         if (pendingPackage != null || !isScreenOnNow() || isDeviceLocked()) return
         val pkg = currentPackage ?: return
-        if (pkg !in PurposeGateStore.selectedPackages(this)) {
+        if (!isManaged(pkg)) {
+            if (visitPermitted) accountFocusUsage()
+            cancelEntryPrompt()
             if (activeSessionOwnerPackage == pkg) clearOverlay()
             visitPermitted = false
             return
         }
-        val decision = visitPolicy.decision(pkg, PurposeGateStore.focusRule(this, pkg),
-            SystemClock.elapsedRealtime())
-        if (decision == FocusDecision.COOLDOWN) {
-            showFocusBlock(pkg)
-        } else if (state is OverlayState.FocusBlocked) {
-            clearOverlay()
-            currentPackage = null
-            handledPackage = null
-            handleForegroundPackage(pkg)
-        }
-    }
-
-    private fun showFocusBlock(pkg: String) {
-        if (!canPresentFor(pkg)) return
-        blockedRemainingSeconds = (visitPolicy.cooldownRemaining(pkg, SystemClock.elapsedRealtime()) + 999) / 1000
-        if (state is OverlayState.FocusBlocked && overlayOwnerPackage == pkg) return
-        accountFocusUsage()
-        // 冷却只阻止进入；已有会话按原保留期限继续，活动会话也先保存再遮挡。
-        if (activeSessionOwnerPackage == pkg) endTargetVisit(pkg)
-        visitPermitted = false
-        clearOverlay()
-        overlayOwnerPackage = pkg
-        setOverlayState(OverlayState.FocusBlocked(
-            "留一点间隔。",
-            "刚刚结束了一次使用。等冷却结束，再决定是否打开。"), fullScreen = true)
+        maybeShowEntryPrompt(pkg)
     }
 
     private fun permitVisit() {
@@ -319,30 +389,49 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     }
 
     private fun leaveFocusPrompt() {
-        PurposeGateStore.recordFocusEvent(this, "walkaways")
-        val cooling = state is OverlayState.FocusBlocked
-        if (!cooling) overlayOwnerPackage?.let { sessions.remove(it) }
-        clearOverlay()
-        visitPermitted = false
-        if (cooling) {
-            cancelForegroundTracking()
-            currentPackage = null
-            handledPackage = null
-        }
-        performGlobalAction(GLOBAL_ACTION_HOME)
+        val owner = overlayOwnerPackage ?: return
+        val pending = state is OverlayState.EntryPrompt
+        if (!pending) return
+        leaveOverlayForHome(owner, keepPendingPrompt = pending)
     }
-    /** 超时后的退出只离开应用，原到时提醒按退出后保留期限保存。 */
+
     private fun leaveExpiredSession() {
         val owner = overlayOwnerPackage ?: return
-        if (state !is OverlayState.TimerFinished) return
-        if (!performGlobalAction(GLOBAL_ACTION_HOME)) return
-        statsForegroundPackage = null
-        PurposeGateStore.recordFocusEvent(this, "walkaways")
+        if (state is OverlayState.TimerFinished) leaveOverlayForHome(owner)
+    }
+
+    private fun leaveOverlayForHome(owner: String, keepPendingPrompt: Boolean = false) {
+        val rehearsal = FlowRehearsal.state.value.active?.takeIf { it.packageName == owner }
+        val strict = rehearsal?.strict ?: PurposeGateStore.strictExitEnabled(this)
+        if (!strict) {
+            if (performGlobalAction(GLOBAL_ACTION_HOME)) settleOverlayExit(owner, keepPendingPrompt)
+            return
+        }
+
+        val promptState = state
+        strictExitOwner = owner
+        lifecycleScope.launch {
+            val removed = withContext(Dispatchers.IO) { StrictTaskExit.removeForegroundTask(owner, verifyRemoval = rehearsal != null) }
+            recordRehearsal(owner, RehearsalCheck.STRICT_EXIT, removed,
+                if (removed) "已核对任务不在系统最近任务列表" else "未能核对任务移除，请检查 Root 和前台任务")
+            if (strictExitOwner != owner || state !== promptState || overlayOwnerPackage != owner) return@launch
+            strictExitOwner = null
+            if (removed || (canPresentFor(owner) && performGlobalAction(GLOBAL_ACTION_HOME))) {
+                if (!removed) android.widget.Toast.makeText(
+                    this@PurposeAccessibilityService, "未能关闭任务，已返回桌面", android.widget.Toast.LENGTH_SHORT
+                ).show()
+                settleOverlayExit(owner, keepPendingPrompt)
+            }
+        }
+    }
+
+    private fun settleOverlayExit(owner: String, keepPendingPrompt: Boolean) {
+        if (owner != rehearsalPackage) PurposeGateStore.recordFocusEvent(this, "walkaways")
         accountFocusUsage()
-        endTargetVisit(owner)
+        endTargetVisit(owner, keepPendingPrompt)
+        usageSession = null
         visitPermitted = false
         cancelForegroundTracking()
-        // 即使迅速返回、桌面事件还未完成去抖，也必须重新恢复这份会话。
         currentPackage = null
         handledPackage = null
     }
@@ -353,6 +442,9 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private var defaultImePackage: String? = null
     private var imePackages: Set<String>? = null
     private var state: OverlayState? by mutableStateOf(null)
+    private var strictExitOwner by mutableStateOf<String?>(null)
+    private val keepOverlayHidden: () -> Unit = {}
+    private var pendingOverlayExit by mutableStateOf<(() -> Unit)?>(null)
     private var timerSeconds = 0L
     private var timerMinutes = 0
     /** 同一会话内累计的超时次数，保留期内切出与返回不重置。 */
@@ -397,7 +489,32 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                ACTION_RULES_CHANGED -> { rulesRevision++; reconcileForegroundWindow(); enforceCurrentFocusRule() }
+                FocusLiveTimer.DismissAction -> {
+                    val posting = intent.getIntExtra(FocusLiveTimer.PostingId, -1)
+                    if (posting == activeLiveTimerPosting) {
+                        liveTimerDismissed = true
+                        activeLiveTimerPosting = null
+                    }
+                }
+                ACTION_RULES_CHANGED -> {
+                    rulesRevision++
+                    if (!PurposeGateStore.appControlEnabled(this@PurposeAccessibilityService)) {
+                        FlowRehearsal.finish(this@PurposeAccessibilityService, "应用管控已关闭")
+                        syncRehearsal()
+                        accountFocusUsage()
+                        cancelForegroundTracking()
+                        sessions.clear()
+                        serviceHandler.removeCallbacks(sessionSweep)
+                        clearOverlay()
+                        currentPackage = null
+                        handledPackage = null
+                        usageSession = null
+                        visitPermitted = false
+                    } else {
+                        reconcileForegroundWindow()
+                        enforceCurrentFocusRule()
+                    }
+                }
             }
         }
     }
@@ -440,10 +557,9 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     }
 
     override fun onServiceConnected() {
+        ScreenBreak.hideTimer(this)
         super.onServiceConnected()
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
-        lastNotificationTitle = null
-        updateOngoingNotification()
         enableWindowListAccess()
         refreshInputMethodCache()
         registerScreenStateReceiver()
@@ -452,66 +568,24 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
                 ?.activityInfo?.packageName
         }.getOrNull()
-        serviceHandler.removeCallbacks(focusPolicyTick)
-        lastUsageMark = SystemClock.elapsedRealtime()
-        serviceHandler.postDelayed(focusPolicyTick, 1000L)
-    }
-
-    private fun updateOngoingNotification() {
-        val pkg = currentPackage?.takeUnless { it == packageName || isSwitcherPackage(it) }
-        val title = if (pkg == null || !isScreenOnNow() || isDeviceLocked()) {
-            "PurposeGate 正在运行"
-        } else {
-            val label = notificationAppLabel ?: appDisplayName(pkg).also { notificationAppLabel = it }
-            val now = System.currentTimeMillis()
-            val minute = now / 60_000L
-            val day = java.time.LocalDate.now()
-            val needsRefresh = notificationUsageRefreshRequested ||
-                minute != notificationUsageMinute || day != notificationUsageDay
-            if (needsRefresh && notificationUsageJob?.isActive != true) {
-                notificationUsageRefreshRequested = false
-                notificationUsageJob = lifecycleScope.launch {
-                    notificationUsageByPackage = withContext(Dispatchers.IO) {
-                        runCatching { todaySystemUsage(this@PurposeAccessibilityService, now) }.getOrNull()
-                    }
-                    notificationUsageMinute = minute
-                    notificationUsageDay = day
+        onScreenOn()
+        rehearsalObserver?.cancel()
+        rehearsalObserver = lifecycleScope.launch {
+            FlowRehearsal.state.collectLatest { report ->
+                syncRehearsal()
+                report.active?.let { run ->
+                    delay((run.expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                    syncRehearsal()
                 }
             }
-            val usage = notificationUsageByPackage
-            if (day != notificationUsageDay || usage == null) {
-                label
-            } else {
-                "$label 今日已使用 ${formatUsageDuration(usage.getOrDefault(pkg, 0L), showBothUnits = true)}"
-            }
         }
-        if (title == lastNotificationTitle) return
-        val channelId = "accessibility_running"
-        val manager = getSystemService(android.app.NotificationManager::class.java)
-        manager.createNotificationChannel(android.app.NotificationChannel(channelId, "后台停顿服务", android.app.NotificationManager.IMPORTANCE_LOW).apply {
-            description = "无障碍服务运行状态，协助保持后台运行"
-            setShowBadge(false)
-        })
-        val intent = android.app.PendingIntent.getActivity(this, 2720, Intent(this, MainActivity::class.java), android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
-        val notification = android.app.Notification.Builder(this, channelId)
-            .setSmallIcon(R.drawable.ic_purposegate)
-            .setContentTitle(title)
-            .setContentIntent(intent).setOngoing(true).setOnlyAlertOnce(true)
-            .setCategory(android.app.Notification.CATEGORY_SERVICE).build()
-        runCatching {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(2720, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(2720, notification)
-            }
-        }.onSuccess { lastNotificationTitle = title }
-            .onFailure { Log.w(TAG, "Foreground notification unavailable", it) }
     }
 
     private fun registerSettingsReceiver() {
         if (settingsReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(ACTION_RULES_CHANGED)
+            addAction(FocusLiveTimer.DismissAction)
         }
         runCatching {
             androidx.core.content.ContextCompat.registerReceiver(this, settingsReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -524,7 +598,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         settingsReceiverRegistered = false
     }
 
-    /** One synchronous accessibility overlay owns the purpose/timer bar. */
+    /** Renders the running visit in either the existing floating bar or a system Live Update. */
     private fun showBar(packageName: String, purpose: String?, hasTimer: Boolean, remainingSeconds: Long) {
         overlayOwnerPackage = packageName
         val seconds = if (hasTimer) remainingSeconds else NO_TIMER
@@ -534,8 +608,40 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             seconds >= 0L -> OverlayState.TimerRunning(seconds)
             else -> return
         }
+        if (seconds > 0L && PurposeGateStore.prefersLiveTimer(this)) {
+            if (liveTimerDismissed) {
+                removeOverlayWindow()
+                overlayIsFullScreen = false
+                state = nextState
+                return
+            }
+            val posting = ++liveTimerPostingId
+            if (FocusLiveTimer.show(this, packageName, purpose, seconds * 1_000L, posting)) {
+                removeOverlayWindow()
+                overlayIsFullScreen = false
+                state = nextState
+                activeLiveTimerPosting = posting
+                serviceHandler.postDelayed({
+                    if (activeLiveTimerPosting != posting || FocusLiveTimer.checkPromotion(this)) return@postDelayed
+                    hideLiveTimer()
+                    if (canPresentFor(packageName)) {
+                        state?.let { setOverlayState(it, fullScreen = false) }
+                    } else if (overlayOwnerPackage == packageName) {
+                        endCurrentForeground()
+                    }
+                }, 1_500L)
+                return
+            }
+        }
         setOverlayState(nextState, fullScreen = false)
     }
+
+    private fun hideLiveTimer() {
+        if (activeLiveTimerPosting == null) return
+        activeLiveTimerPosting = null
+        FocusLiveTimer.hide(this)
+    }
+
     private fun showRunningBar(packageName: String) {
         overlayOwnerPackage = packageName
         setOverlayState(OverlayState.RunningBar, fullScreen = false)
@@ -566,16 +672,15 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         }, 1_000L)
     }
     override fun onUnbind(intent: Intent?): Boolean {
-        notificationUsageJob?.cancel()
-        notificationUsageRefreshRequested = false
-        notificationUsageMinute = Long.MIN_VALUE
-        notificationUsageDay = null
-        notificationUsageByPackage = null
+        dailyActivity.observe(null, operable = false, serviceRunning = false)
+        screenBreak.stop()
         accountFocusUsage()
         serviceHandler.removeCallbacks(focusPolicyTick)
-        stopForeground(STOP_FOREGROUND_REMOVE)
         unregisterScreenStateReceiver()
         unregisterSettingsReceiver()
+        rehearsalObserver?.cancel()
+        FlowRehearsal.finish(this, "无障碍服务已断开，演练结束")
+        syncRehearsal()
         cancelForegroundTracking()
         serviceHandler.removeCallbacks(sessionSweep)
         sessions.clear()
@@ -610,7 +715,10 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     /** Reset the usage sampling boundary when the display wakes. */
     private fun onScreenOn() {
+        if (screenBreak.onScreenOn()) dailyActivity.finishAfterRest()
         lastUsageMark = SystemClock.elapsedRealtime()
+        serviceHandler.removeCallbacks(focusPolicyTick)
+        serviceHandler.postDelayed(focusPolicyTick, ACTIVE_FOREGROUND_POLL_MS)
     }
 
     /**
@@ -618,28 +726,32 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
      * 但按该应用的规则保留会话，解锁回到同一个应用时可以恢复。
      */
     private fun onScreenOff() {
+        serviceHandler.removeCallbacks(focusPolicyTick)
+        dailyActivity.observe(null, operable = false, screenPaused = true)
+        screenBreak.observe(false, screenOff = !isScreenOnNow())
         // 息屏前的最后一段也算一次使用：先按亮屏结算，再按离开处理。
         cancelForegroundTracking()
-        statsForegroundPackage = null
-        endCurrentForeground(screenOn = true)
+        endCurrentForeground(screenUsable = true)
     }
 
     /** 解锁后重新确认真实前台应用，避免息屏期间留下过期状态。 */
     private fun onScreenUnlocked() {
+        onScreenOn()
         cancelForegroundTracking()
         currentPackage = null
         handledPackage = null
         refreshInputMethodCache()
         // Unlock is a new foreground observation, never permission to reuse a cached app.
-        reconcileForegroundWindow()
+        if (needsForegroundWindows()) reconcileForegroundWindow()
+        screenBreak.observe(true)
     }
 
     /**
      * 一次前台快照：先把窗口补上包名，再交给 [readForeground] 做纯判定。
      * 读失败返回 null（读不到不等于没有前台应用）。
      */
-    private fun observeForeground(): ForegroundReading? = runCatching {
-        val applicationWindows = windows.orEmpty()
+    private fun observeForeground(snapshot: List<AccessibilityWindowInfo>? = null): ForegroundReading? = runCatching {
+        val applicationWindows = (snapshot ?: windows.orEmpty())
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val now = SystemClock.elapsedRealtime()
         val liveIds = applicationWindows.mapTo(HashSet()) { it.id }
@@ -662,6 +774,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 bounds = WindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
             )
         }
+        lastWindowObservationAt = now
         readForeground(
             windows = snapshots,
             ignoredPackages = ignoredForegroundPackages,
@@ -705,8 +818,8 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
      * 观察前台，并在确认离开时立刻结束当前访问。
      * 弹窗、授权与复核都经过这里，避免“已经切走还弹窗”。
      */
-    private fun observeAndRetire(): ForegroundReading? {
-        val reading = observeForeground() ?: return null
+    private fun observeAndRetire(snapshot: List<AccessibilityWindowInfo>? = null): ForegroundReading? {
+        val reading = observeForeground(snapshot) ?: return null
         val destination = reading.packageName
         if (destination != null || reading.settling) barForegroundUnknownSince = null
         if (reading.settling || (destination != null && destination != currentPackage)) {
@@ -715,25 +828,22 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         return reading
     }
 
-    /** 结束当前前台访问：结算用量、按规则开始冷却、保存会话并立即收层。可重复调用。 */
-    private fun endCurrentForeground(screenOn: Boolean = isScreenOnNow()) {
-        val previous = currentPackage
-        if (previous != null) {
-            accountFocusUsage(screenOn)
-            if (visitPermitted) {
-                visitPolicy.leave(previous, SystemClock.elapsedRealtime(), PurposeGateStore.focusRule(this, previous))
-            }
-        }
-        activeSessionOwnerPackage?.let { endTargetVisit(it) }
+    /** 结束当前前台访问：结算用量、保存会话并立即收层。可重复调用。 */
+    private fun endCurrentForeground(screenUsable: Boolean = isScreenOnNow() && !isDeviceLocked()) {
+        cancelEntryPrompt()
+        if (currentPackage != null) accountFocusUsage(screenUsable)
+        activeSessionOwnerPackage?.let { endTargetVisit(it, keepPendingPrompt = strictExitOwner == it) }
+        usageSession = null
         visitPermitted = false
         currentPackage = null
         handledPackage = null
+        updateDailyActivity()
     }
 
-    /** 窗口事件补前台变化；一秒一次的 tick 也会调用，用来修复漏发的事件。 */
+    /** 窗口事件触发复核，亮屏时按前台状态安排定期补查，防止遗漏系统事件。 */
     private fun reconcileForegroundWindow() {
         if (!isScreenOnNow() || isDeviceLocked()) {
-            if (activeSessionOwnerPackage != null) onScreenOff()
+            if (activeSessionOwnerPackage != null || entryPromptAt != null) onScreenOff()
             return
         }
         val reading = observeAndRetire()
@@ -753,12 +863,12 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     private fun hideBarIfForegroundStaysUnknown() {
         val owner = overlayOwnerPackage ?: return
-        if (overlayView == null || overlayIsFullScreen) return
+        if (state == null || overlayIsFullScreen) return
         val now = SystemClock.elapsedRealtime()
         val since = barForegroundUnknownSince ?: now.also { barForegroundUnknownSince = it }
         if (now - since < UNKNOWN_FOREGROUND_BAR_TIMEOUT_MS) return
 
-        // Losing window visibility isn't proof of leaving. Save the session without starting cooldown.
+        // Losing window visibility isn't proof of leaving. Keep the session for a confirmed return.
         accountFocusUsage()
         endTargetVisit(owner)
         visitPermitted = false
@@ -773,6 +883,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     }
 
     private fun cancelForegroundTracking() {
+        cancelEntryPrompt()
         clearPendingForeground()
         windowRecheckScheduled = false
         serviceHandler.removeCallbacks(windowRecheck)
@@ -813,7 +924,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     /** 每次展示、每个按钮动作都要有一次新的、肯定在前台的证据。 */
     private fun canPresentFor(owner: String): Boolean {
-        if (!isScreenOnNow() || isDeviceLocked()) return false
+        if (!isManaged(owner) || !isScreenOnNow() || isDeviceLocked()) return false
         val reading = observeAndRetire() ?: return false
         if (reading.settling) {
             requestWindowRecheck()
@@ -839,7 +950,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        if (!isScreenOnNow() || isDeviceLocked()) return
+        if (!needsForegroundWindows() || !isScreenOnNow() || isDeviceLocked()) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             val relevant = AccessibilityEvent.WINDOWS_CHANGE_ADDED or AccessibilityEvent.WINDOWS_CHANGE_REMOVED or
                 AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or
@@ -856,11 +967,10 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         if (event.eventTime < lastEventTime) return
         lastEventTime = event.eventTime
 
-        val eventWindow = runCatching {
-            windows.orEmpty().firstOrNull {
-                it.id == event.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
-            }
-        }.getOrNull()
+        val currentWindows = runCatching { windows.orEmpty() }.getOrNull()
+        val eventWindow = currentWindows?.firstOrNull {
+            it.id == event.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        }
         if (eventWindow == null) {
             // 新应用的事件可能先于窗口出现在列表里：这只能证明“要切走”，不能立刻入驻。
             // 先压住正要弹窗或被离开的应用的弹窗并复核，不确定时绝不拿事件包名兜底弹窗。
@@ -869,13 +979,15 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             requestWindowRecheck()
             return
         }
-        val rootPackage = runCatching { eventWindow.root?.packageName?.toString() }.getOrNull()
-        if (rootPackage != null && rootPackage != eventPackage) return
+        if (windowPackages[eventWindow.id] != eventPackage) {
+            val rootPackage = runCatching { eventWindow.root?.packageName?.toString() }.getOrNull()
+            if (rootPackage != null && rootPackage != eventPackage) return
+        }
         // 事件是窗口包名的可靠来源：根节点暂时读不到时也能补上，
         // 正在切入的窗口因此能被下一轮快照识别为“切换中”。
         windowPackages[eventWindow.id] = eventPackage
 
-        val reading = observeAndRetire() ?: return
+        val reading = observeAndRetire(currentWindows) ?: return
         if (reading.packageName != null && reading.packageName != eventPackage) {
             // 事件来自一个不是当前前台的应用（旧应用尾随事件，或正在切入的窗口）：
             // 不据此入驻新应用，只压住旧应用的弹窗，交给窗口列表复核。
@@ -943,6 +1055,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 else -> {
                     clearPendingForeground()
                     handleForegroundPackage(candidate)
+                    updateDailyActivity()
                 }
             }
         }
@@ -953,44 +1066,29 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         packageName in LAUNCHER_PACKAGES || packageName == defaultHomePackage
 
     private fun handleForegroundPackage(packageName: String) {
-        val isManaged = packageName in PurposeGateStore.selectedPackages(this)
-        if (isManaged && !canPresentFor(packageName)) return
-        if (statsForegroundPackage != packageName) {
-            statsForegroundPackage = packageName
-            if (isManaged) PurposeGateStore.recordAppOpen(this, packageName)
-        }
+        syncRehearsal()
+        if (isManaged(packageName) && !canPresentFor(packageName)) return
         if (packageName == currentPackage) {
             activeSessionOwnerPackage?.takeIf { it != packageName }?.let { endTargetVisit(it) }
             return
         }
 
-        // 结束上一次访问（结算用量、开始冷却、保存会话并收层）。可重复调用。
+        // 结束上一次访问（结算用量、保存会话并收层）。可重复调用。
         endCurrentForeground()
         Log.d(TAG, "foreground -> $packageName")
         currentPackage = packageName
-        notificationUsageRefreshRequested = true
-        updateOngoingNotification()
 
         runCatching {
-            val selected = PurposeGateStore.selectedPackages(this)
-            val modes = PurposeGateStore.modes(this)
-            if (packageName !in selected) {
+            val modes = effectiveModes(packageName)
+            if (!isManaged(packageName)) {
                 // 停在未选中的应用或桌面上：结束上一轮判断，等重新回到目标应用。
                 handledPackage = null
                 return
             }
 
-            val decision = visitPolicy.decision(packageName, PurposeGateStore.focusRule(this, packageName),
-                SystemClock.elapsedRealtime())
-            if (decision == FocusDecision.COOLDOWN) {
-                handledPackage = packageName
-                showFocusBlock(packageName)
-                return
-            }
-
             // 保留期限内回到同一个目标应用：恢复上次状态，不再弹窗。
             if (restoreSession(packageName)) {
-                visitPermitted = true
+                if (state !is OverlayState.EntryPrompt) permitVisit()
                 handledPackage = packageName
                 return
             }
@@ -1004,36 +1102,75 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             }
 
             if (modes.isEmpty()) {
-                visitPermitted = true
+                permitVisit()
                 handledPackage = packageName
                 return
             }
             if (handledPackage == packageName) return
             handledPackage = packageName
 
-            val appName = notificationAppLabel ?: appDisplayName(packageName)
-            when {
-                PurposeGateStore.MODE_TIMER in modes && PurposeGateStore.MODE_PURPOSE in modes ->
-                    showPrompt(packageName, OverlayState.CombinedPrompt(appName))
-                PurposeGateStore.MODE_TIMER in modes ->
-                    showPrompt(packageName, OverlayState.TimerPrompt(appName))
-                PurposeGateStore.MODE_PURPOSE in modes ->
-                    showPrompt(packageName, OverlayState.PurposePrompt(appName))
+            val delayMs = effectiveRule(packageName).entryPromptDelaySeconds.toRuleMillis()
+            entryPromptAt = SystemClock.elapsedRealtime() + delayMs
+            if (delayMs == 0L) {
+                maybeShowEntryPrompt(packageName)
+            } else {
+                permitVisit()
+                serviceHandler.postDelayed(entryPromptWakeup, delayMs)
             }
         }
     }
 
-    private fun showPrompt(packageName: String, nextState: OverlayState) {
-        if (!canPresentFor(packageName)) return
-        PurposeGateStore.recordFocusEvent(this, "pauses")
+    private fun cancelEntryPrompt() {
+        entryPromptAt = null
+        serviceHandler.removeCallbacks(entryPromptWakeup)
+    }
+
+    private fun maybeShowEntryPrompt(packageName: String) {
+        val deadline = entryPromptAt ?: return
+        if (SystemClock.elapsedRealtime() < deadline || !canPresentFor(packageName)) return
+
+        val modes = effectiveModes(packageName)
+        val appName = appDisplayName(packageName)
+        val rule = effectiveRule(packageName)
+        val now = SystemClock.elapsedRealtime()
+        val prompt = EntryPromptState(
+            confirmDeadline = now + rule.confirmDelaySeconds.toRuleMillis(),
+            skipDeadline = now + rule.skipDelaySeconds.toRuleMillis(),
+            rehearsalSeconds = FlowRehearsal.INITIAL_SECONDS.takeIf { rehearsalPackage == packageName }
+        )
+        val nextState = when {
+            PurposeGateStore.MODE_TIMER in modes && PurposeGateStore.MODE_PURPOSE in modes ->
+                OverlayState.CombinedPrompt(appName, prompt)
+            PurposeGateStore.MODE_TIMER in modes -> OverlayState.TimerPrompt(appName, prompt)
+            PurposeGateStore.MODE_PURPOSE in modes -> OverlayState.PurposePrompt(appName, prompt)
+            else -> null
+        }
+        cancelEntryPrompt()
+        if (nextState == null) {
+            if (!visitPermitted) permitVisit()
+            return
+        }
+        accountFocusUsage()
+        visitPermitted = false
         overlayOwnerPackage = packageName
         setOverlayState(nextState, fullScreen = true)
         if (overlayView == null) {
             // 悬浮窗没能创建：不能把这次进入记成“已处理”，否则会静默放行。
             Log.e(TAG, "悬浮窗创建失败，$packageName 的停顿弹窗没有显示")
+            recordRehearsal(packageName, RehearsalCheck.ENTRY, false, "未能创建首次提醒窗口")
             clearOverlay()
             handledPackage = null
             currentPackage = null
+        } else {
+            val session = UsageSessionId.now()
+            usageSession = session
+            if (rehearsalPackage == packageName) {
+                val waited = now - deadline + rule.entryPromptDelaySeconds.toRuleMillis()
+                recordRehearsal(packageName, RehearsalCheck.ENTRY, waited >= 2_000L,
+                    "设定 2 秒，识别前台后约 ${waited} 毫秒弹出")
+            } else {
+                PurposeGateStore.recordAppPrompt(this, packageName, session = session)
+            }
         }
     }
 
@@ -1051,29 +1188,25 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     /**
      * 目标应用离开前台：把悬浮窗或跳过状态按生效规则保存为限时会话。
-     * 悬浮条、全屏弹窗与提醒立即收起，宽限期内仅保存会话并按实际时长计时。
+     * 悬浮条、全屏弹窗与提醒立即收起，宽限期内保留会话，使用倒计时和续用等待暂停。
      */
-    private fun endTargetVisit(packageName: String) {
+    private fun endTargetVisit(packageName: String, keepPendingPrompt: Boolean = false) {
         if (activeSessionOwnerPackage != packageName) return
         val currentState = state
-        if (currentState is OverlayState.FocusBlocked) {
-            // 离开冷却页不删除会话，也不重置原先的保留期限。
-            clearOverlay()
-            return
-        }
         val snapshot = when (currentState) {
             is OverlayState.TimerRunning,
             is OverlayState.CombinedBar,
             is OverlayState.PurposeBar,
             is OverlayState.TimerFinished,
             OverlayState.RunningBar -> currentState
-            // 停顿弹窗不是可恢复的会话：离开就当作没进过，回来重新弹。
+            is OverlayState.EntryPrompt -> currentState.takeIf { keepPendingPrompt }
             else -> null
         }
-        val retentionMs = PurposeGateStore.focusRule(this, packageName).sessionRetentionSeconds * 1000L
-        if (snapshot != null && retentionMs > 0) {
+        val retentionMs = effectiveRule(packageName).sessionRetentionSeconds.toRuleMillis()
+        val now = SystemClock.elapsedRealtime()
+        val expiresAt = (snapshot as? OverlayState.TimerFinished)?.closeOnlyExpiresAt ?: (now + retentionMs)
+        if (snapshot != null && retentionMs > 0 && expiresAt > now) {
             val params = overlayLayoutParams
-            val now = SystemClock.elapsedRealtime()
             sessions[packageName] = PausedSession(
                 packageName = packageName,
                 state = snapshot,
@@ -1081,16 +1214,18 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 timerMinutes = timerMinutes,
                 timerTimeoutCount = timerTimeoutCount,
                 savedAtElapsedRealtime = now,
-                expiresAtElapsedRealtime = now + retentionMs,
+                expiresAtElapsedRealtime = expiresAt,
                 windowX = params?.x ?: OVERLAY_DEFAULT_X,
-                windowY = params?.y ?: OVERLAY_DEFAULT_Y
+                windowY = params?.y ?: OVERLAY_DEFAULT_Y,
+                usageSession = usageSession,
+                liveTimerDismissed = liveTimerDismissed
             )
         } else {
             sessions.remove(packageName)
         }
         scheduleSessionSweep()
 
-        // 会话快照已保存：离开后立即收起悬浮条，恢复时按离开时长扣减。
+        // 会话快照已保存：离开后立即收起悬浮条，恢复时继续原剩余时间。
         clearOverlay()
     }
 
@@ -1104,9 +1239,11 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             dropSession(packageName)
             return false
         }
+        usageSession = session.usageSession
         val savedState = session.state
-        val remaining = session.remainingSeconds - elapsed / 1000L
+        val remaining = session.remainingSeconds
         state = savedState
+        liveTimerDismissed = session.liveTimerDismissed
         timerMinutes = session.timerMinutes
         timerTimeoutCount = session.timerTimeoutCount
         when (savedState) {
@@ -1121,6 +1258,10 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 } else {
                     timerSeconds = remaining
                     showBar(packageName, purpose, hasTimer = true, remainingSeconds = remaining)
+                    if (state == null) {
+                        clearOverlay()
+                        return false
+                    }
                     restartTimerTick()
                 }
             }
@@ -1131,11 +1272,48 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 remainingSeconds = NO_TIMER
             )
             OverlayState.RunningBar -> showRunningBar(packageName)
-            is OverlayState.TimerFinished -> setOverlayState(savedState, fullScreen = true)
-            // 停顿弹窗不是可恢复的会话。
+            is OverlayState.TimerFinished -> setOverlayState(
+                savedState.copy(
+                    continueAtElapsedRealtime = savedState.continueAtElapsedRealtime + elapsed,
+                    closeOnlyExpiresAt = session.expiresAtElapsedRealtime.takeIf { savedState.timeoutCount > MAX_TIMEOUT_EXTENSIONS }
+                ),
+                fullScreen = true
+            )
+            is OverlayState.EntryPrompt -> {
+                overlayOwnerPackage = packageName
+                setOverlayState(savedState, fullScreen = true)
+                if (overlayView == null) {
+                    clearOverlay()
+                    return false
+                }
+            }
             else -> return false
         }
         overlayOwnerPackage = packageName
+        if (rehearsalPackage == packageName) {
+            when (val restored = state) {
+                is OverlayState.TimerRunning, is OverlayState.CombinedBar -> {
+                    recordRehearsal(packageName, RehearsalCheck.TIMER_RESUME,
+                        remaining > 0 && timerSeconds == remaining,
+                        "离开时剩 $remaining 秒，恢复时剩 $timerSeconds 秒")
+                }
+                is OverlayState.TimerFinished -> {
+                    if (restored.timeoutCount > MAX_TIMEOUT_EXTENSIONS) {
+                        recordRehearsal(packageName, RehearsalCheck.LIMIT_RESUME, true, "保留期内重开仍显示关闭弹窗")
+                    } else {
+                        val before = (savedState as? OverlayState.TimerFinished)?.let {
+                            (it.continueAtElapsedRealtime - session.savedAtElapsedRealtime).coerceAtLeast(0L)
+                        } ?: 0L
+                        if (before > 0L) {
+                            val after = (restored.continueAtElapsedRealtime - now).coerceAtLeast(0L)
+                            recordRehearsal(packageName, RehearsalCheck.TIMEOUT_RESUME, before == after,
+                                "离开前剩 ${before} 毫秒，恢复时剩 ${after} 毫秒")
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
         restoreOverlayPosition(session.windowX, session.windowY)
         sessions.remove(packageName)
         scheduleSessionSweep()
@@ -1144,7 +1322,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
 
     private fun dropSession(packageName: String) {
         sessions.remove(packageName)
-        if (activeSessionOwnerPackage == packageName && state !is OverlayState.FocusBlocked) clearOverlay()
+        if (activeSessionOwnerPackage == packageName) clearOverlay()
     }
 
     private fun sweepSessions() {
@@ -1165,6 +1343,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     }
 
     private fun restartTimerTick() {
+        timerEndsAt = SystemClock.elapsedRealtime() + timerSeconds * 1_000L
         serviceHandler.removeCallbacks(timerTick)
         serviceHandler.postDelayed(timerTick, 1000L)
     }
@@ -1181,9 +1360,10 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        dailyActivity.observe(null, operable = false, serviceRunning = false)
+        screenBreak.stop()
         accountFocusUsage()
         serviceHandler.removeCallbacks(focusPolicyTick)
-        stopForeground(STOP_FOREGROUND_REMOVE)
         unregisterScreenStateReceiver()
         unregisterSettingsReceiver()
         cancelForegroundTracking()
@@ -1201,10 +1381,13 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
      * 所以保留期限内回到应用不会出现“消失一下又出现”。
      */
     private fun setOverlayState(nextState: OverlayState, fullScreen: Boolean) {
+        hideLiveTimer()
+        pendingOverlayExit = null
         state = nextState
         val view = overlayView
         if (view == null) {
             createOverlayWindow(fullScreen)
+            updateDailyActivity()
             return
         }
         if (overlayIsFullScreen != fullScreen) {
@@ -1220,6 +1403,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         val params = overlayLayoutParams ?: return
         runCatching { windowManager.updateViewLayout(view, params) }
             .onFailure { clearOverlay() }
+        updateDailyActivity()
     }
 
     private fun createOverlayWindow(fullScreen: Boolean) {
@@ -1335,19 +1519,28 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
         return false
     }
 
+    private fun removeOverlayWindow() {
+        overlayView?.let { view ->
+            view.removeCallbacks(dragUpdate)
+            runCatching { windowManager.removeView(view) }
+        }
+        dragUpdatePosted = false
+        overlayView = null
+        overlayLayoutParams = null
+    }
+
     private fun clearOverlay() {
+        strictExitOwner = null
+        pendingOverlayExit = null
         barForegroundUnknownSince = null
         serviceHandler.removeCallbacks(timerTick)
-        overlayView?.removeCallbacks(dragUpdate)
-        dragUpdatePosted = false
+        hideLiveTimer()
+        removeOverlayWindow()
+        liveTimerDismissed = false
+        timerEndsAt = 0L
         timerSeconds = 0
         timerMinutes = 0
         timerTimeoutCount = 0
-        overlayView?.let { view ->
-            runCatching { windowManager.removeView(view) }
-        }
-        overlayView = null
-        overlayLayoutParams = null
         overlayIsFullScreen = true
         state = null
         overlayOwnerPackage = null
@@ -1357,22 +1550,34 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private fun beginVisit(minutes: Int, purpose: String?, hasTimer: Boolean): Boolean {
         val owner = overlayOwnerPackage ?: return false
         if (!canPresentFor(owner)) return false
+        val firstUse = state is OverlayState.EntryPrompt
+        val rehearsing = rehearsalPackage == owner
         permitVisit()
         clearOverlay()
         overlayOwnerPackage = owner
         timerMinutes = if (hasTimer) minutes else 0
-        timerSeconds = if (hasTimer) minutes * 60L else 0L
+        timerSeconds = when {
+            !hasTimer -> 0L
+            !rehearsing -> minutes * 60L
+            firstUse -> FlowRehearsal.INITIAL_SECONDS
+            else -> FlowRehearsal.EXTENSION_SECONDS
+        }
         showBar(owner, purpose, hasTimer, timerSeconds)
-        if (overlayView == null) {
-            // 悬浮条没能创建：撤销这次授权，别让用户以为已经在计时。
-            Log.e(TAG, "悬浮窗创建失败，$owner 的悬浮条没有显示")
+        if (state == null) {
+            Log.e(TAG, "无法显示 $owner 的计时或目的状态")
+            if (firstUse) recordRehearsal(owner, RehearsalCheck.CONFIRM, false, "确认后未能显示计时")
             clearOverlay()
             visitPermitted = false
             currentPackage = null
             handledPackage = null
             return false
         }
+        updateDailyActivity()
         if (hasTimer) restartTimerTick()
+        if (rehearsing && firstUse) recordRehearsal(
+            owner, RehearsalCheck.CONFIRM, hasTimer && timerSeconds == FlowRehearsal.INITIAL_SECONDS,
+            "确认后已显示计时，从 $timerSeconds 秒开始"
+        )
         return true
     }
 
@@ -1387,6 +1592,7 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     private fun showTimerFinished(packageName: String): Boolean {
         if (!canPresentFor(packageName)) return false
         if (state is OverlayState.TimerFinished) return true
+        accountFocusUsage()
         val purpose = (state as? OverlayState.CombinedBar)?.purpose
         timerSeconds = 0L
         timerTimeoutCount += 1
@@ -1395,29 +1601,41 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
             OverlayState.TimerFinished(
                 minutes = timerMinutes,
                 timeoutCount = timerTimeoutCount,
-                continueAtElapsedRealtime = SystemClock.elapsedRealtime() + timerTimeoutCount * 10_000L,
+                continueAtElapsedRealtime = SystemClock.elapsedRealtime() + timerTimeoutCount *
+                    (if (rehearsalPackage == packageName) FlowRehearsal.WAIT_STEP_MS else 10_000L),
                 purpose = purpose
             ),
             fullScreen = true
         )
+        if (overlayView != null) {
+            if (rehearsalPackage != packageName) PurposeGateStore.recordAppPrompt(this, packageName, timeout = true)
+            else if (timerTimeoutCount > MAX_TIMEOUT_EXTENSIONS) {
+                recordRehearsal(packageName, RehearsalCheck.LIMIT, timerTimeoutCount == MAX_TIMEOUT_EXTENSIONS + 1,
+                    "第 $timerTimeoutCount 次超时，只提供关闭按钮")
+            }
+        }
         return true
     }
 
     /** 追加固定三分钟，沿用本次目的与超时次数，而非开始新的会话。 */
-    private fun continueTimerAfterTimeout() {
+    private fun continueTimerAfterTimeout(confirmedAtMs: Long) {
         val finished = state as? OverlayState.TimerFinished ?: return
+        if (finished.timeoutCount > MAX_TIMEOUT_EXTENSIONS ||
+            SystemClock.elapsedRealtime() < finished.continueAtElapsedRealtime) return
         val owner = overlayOwnerPackage ?: return
-        if (SystemClock.elapsedRealtime() < finished.continueAtElapsedRealtime) return
         if (!beginVisit(TIMEOUT_EXTENSION_MINUTES, finished.purpose, hasTimer = true)) return
         timerTimeoutCount = finished.timeoutCount
-        PurposeGateStore.recordAppExtension(this, owner, TIMEOUT_EXTENSION_MINUTES)
+        val session = usageSession
+        if (session != null && owner != rehearsalPackage) {
+            PurposeGateStore.recordUsageExtension(this, owner, session, finished.timeoutCount, confirmedAtMs)
+        }
     }
 
     private val timerTick = object : Runnable {
         override fun run() {
             val owner = overlayOwnerPackage ?: return
             if (state !is OverlayState.TimerRunning && state !is OverlayState.CombinedBar) return
-            timerSeconds = (timerSeconds - 1L).coerceAtLeast(0L)
+            timerSeconds = (timerEndsAt - SystemClock.elapsedRealtime() + 999L).coerceAtLeast(0L) / 1_000L
             if (timerSeconds == 0L) {
                 // Resolve a departure before presenting an expired timer over an unselected app.
                 reconcileForegroundWindow()
@@ -1441,12 +1659,21 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
     @OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
     @Composable
     private fun OverlayContent() {
+        val scene = OverlayUiTarget(state, overlayOwnerPackage)
+        if (scene.state?.kind()?.isPrompt == true) {
+            // The prompt already animates in from the bottom. Keep the bar transition out of its window.
+            key(scene.contentKey) {
+                val exit = pendingOverlayExit ?: keepOverlayHidden.takeIf { strictExitOwner != null && strictExitOwner == scene.owner }
+                CompositionLocalProvider(LocalOverlayExit provides exit) {
+                    RenderOverlay(scene, rulesRevision)
+                }
+            }
+            return
+        }
         val motion = MaterialTheme.motionScheme
         val effects = motion.defaultEffectsSpec<Float>()
         val spatial = motion.defaultSpatialSpec<Float>()
-        val scene = OverlayUiTarget(state, overlayOwnerPackage)
         val transition = androidx.compose.animation.core.updateTransition(scene, label = "overlay")
-
         val revision = rulesRevision
         transition.AnimatedContent(
             // Countdown values keep their content key; only a new owner or kind changes screens.
@@ -1457,78 +1684,91 @@ class PurposeAccessibilityService : AccessibilityService(), SavedStateRegistryOw
                 )
             }
         ) { target ->
-            val currentState = target.state
-            val promptRule = androidx.compose.runtime.remember(revision, target.owner, currentState?.kind()) {
-                PurposeGateStore.focusRule(this@PurposeAccessibilityService, target.owner.orEmpty())
-            }
             FadingContent(isCurrent = target.contentKey == scene.contentKey, fadeSpec = effects) {
-                // Outgoing lambdas must never act on a different application's new overlay.
-                val mayAct = {
-                    target.contentKey == OverlayUiTarget(state, overlayOwnerPackage).contentKey &&
-                        target.owner?.let { canPresentFor(it) } == true
-                }
-                val confirmTimer: (Int) -> Unit = { if (mayAct()) startTimer(it) }
-                val dismiss = { if (mayAct()) dismissPrompt() }
-                val leave = { if (mayAct()) leaveFocusPrompt() }
-                when (currentState) {
-                    is OverlayState.TimerPrompt -> TimerPromptContent(
-                        currentState.appName, confirmTimer, dismiss,
-                        promptRule.confirmDelaySeconds, promptRule.skipDelaySeconds, promptRule.allowSkip, leave
-                    )
-                    is OverlayState.TimerRunning -> TimerBarContent(
-                        currentState.remainingSeconds, PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
-                    )
-                    is OverlayState.TimerFinished -> TimerFinishedContent(
-                        minutes = currentState.minutes,
-                        continueAtElapsedRealtime = currentState.continueAtElapsedRealtime,
-                        onContinue = { if (mayAct()) continueTimerAfterTimeout() },
-                        onLeave = { if (mayAct()) leaveExpiredSession() }
-                    )
-                    is OverlayState.PurposePrompt -> PurposePromptContent(
-                        appName = currentState.appName,
-                        onPurpose = { if (mayAct()) startPurposeBar(it) },
-                        onDismiss = dismiss,
-                        confirmDelaySeconds = promptRule.confirmDelaySeconds,
-                        skipDelaySeconds = promptRule.skipDelaySeconds,
-                        allowSkip = promptRule.allowSkip, onLeave = leave
-                    )
-                    is OverlayState.CombinedPrompt -> CombinedPromptContent(
-                        appName = currentState.appName,
-                        onConfirm = { minutes, purpose ->
-                            if (mayAct()) {
-                                when {
-                                    minutes != null && purpose != null -> startCombined(minutes, purpose)
-                                    minutes != null -> startTimer(minutes)
-                                    purpose != null -> startPurposeBar(purpose)
-                                }
-                            }
-                        },
-                        onDismiss = dismiss,
-                        confirmDelaySeconds = promptRule.confirmDelaySeconds,
-                        skipDelaySeconds = promptRule.skipDelaySeconds,
-                        allowSkip = promptRule.allowSkip, onLeave = leave
-                    )
-                    is OverlayState.CombinedBar -> CombinedBarContent(
-                        purpose = currentState.purpose,
-                        remainingSeconds = currentState.remainingSeconds,
-                        scale = PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
-                    )
-                    is OverlayState.PurposeBar -> PurposeBarContent(
-                        currentState.purpose, PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
-                    )
-                    OverlayState.RunningBar -> RunningBarContent(
-                        PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
-                    )
-                    is OverlayState.FocusBlocked -> FocusBlockedContent(
-                        currentState.title, currentState.body,
-                        blockedRemainingSeconds, leave
-                    )
-                    null -> Unit
-                }
+                RenderOverlay(target, revision)
             }
         }
     }
 
+    @Composable
+    private fun RenderOverlay(target: OverlayUiTarget, revision: Int) {
+        val currentState = target.state
+        val promptRule = androidx.compose.runtime.remember(revision, target.owner, currentState?.kind()) {
+            effectiveRule(target.owner.orEmpty())
+        }
+        // Outgoing lambdas must never act on a different application's new overlay.
+        val mayAct = {
+            target.contentKey == OverlayUiTarget(state, overlayOwnerPackage).contentKey &&
+                target.owner?.let { canPresentFor(it) } == true
+        }
+        fun closeWithAnimation(action: () -> Unit) {
+            if (pendingOverlayExit != null || strictExitOwner != null || !mayAct()) return
+            pendingOverlayExit = {
+                pendingOverlayExit = null
+                if (mayAct()) action()
+            }
+        }
+        val confirmTimer: (Int) -> Unit = { minutes -> closeWithAnimation { startTimer(minutes) } }
+        val dismiss = { closeWithAnimation(::dismissPrompt) }
+        val leave = { closeWithAnimation(::leaveFocusPrompt) }
+        when (currentState) {
+            is OverlayState.TimerPrompt -> TimerPromptContent(
+                currentState.appName, confirmTimer, dismiss,
+                currentState.prompt, promptRule.allowSkip, leave
+            )
+            is OverlayState.TimerRunning -> TimerBarContent(
+                currentState.remainingSeconds, PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
+            )
+            is OverlayState.TimerFinished -> TimerFinishedContent(
+                minutes = currentState.minutes,
+                timeoutCount = currentState.timeoutCount,
+                closeOnly = currentState.timeoutCount > MAX_TIMEOUT_EXTENSIONS,
+                rehearsal = rehearsalPackage != null && target.owner == rehearsalPackage,
+                continueAtElapsedRealtime = currentState.continueAtElapsedRealtime,
+                onContinue = {
+                    val confirmedAtMs = System.currentTimeMillis()
+                    closeWithAnimation { continueTimerAfterTimeout(confirmedAtMs) }
+                },
+                onLeave = { closeWithAnimation(::leaveExpiredSession) }
+            )
+            is OverlayState.PurposePrompt -> PurposePromptContent(
+                appName = currentState.appName,
+                onPurpose = { purpose -> closeWithAnimation { startPurposeBar(purpose) } },
+                onDismiss = dismiss,
+                prompt = currentState.prompt,
+                allowSkip = promptRule.allowSkip, onLeave = leave
+            )
+            is OverlayState.CombinedPrompt -> CombinedPromptContent(
+                appName = currentState.appName,
+                onConfirm = { minutes, purpose ->
+                    closeWithAnimation {
+                        when {
+                            minutes != null && purpose != null -> startCombined(minutes, purpose)
+                            minutes != null -> startTimer(minutes)
+                            purpose != null -> startPurposeBar(purpose)
+                        }
+                    }
+                },
+                onDismiss = dismiss,
+                prompt = currentState.prompt,
+                allowSkip = promptRule.allowSkip, onLeave = leave
+            )
+            is OverlayState.CombinedBar -> CombinedBarContent(
+                purpose = currentState.purpose,
+                remainingSeconds = currentState.remainingSeconds,
+                scale = PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
+            )
+            is OverlayState.PurposeBar -> PurposeBarContent(
+                currentState.purpose, PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
+            )
+            OverlayState.RunningBar -> RunningBarContent(
+                PurposeGateStore.overlayScale(this@PurposeAccessibilityService)
+            )
+            null -> Unit
+        }
+
+
+    }
 
     @Composable
     private fun OverlayTheme(content: @Composable () -> Unit) {

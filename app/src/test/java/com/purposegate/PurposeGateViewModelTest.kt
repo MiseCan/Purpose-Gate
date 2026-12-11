@@ -1,7 +1,6 @@
 package com.purposegate
 
 import android.app.Application
-import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,13 +16,12 @@ class PurposeGateViewModelTest {
         val app = RuntimeEnvironment.getApplication()
         app.getSharedPreferences("purpose_gate", 0).edit().clear().commit()
         val store = ViewModelStore()
-        val model = PurposeGateViewModel(app, SavedStateHandle())
+        val model = PurposeGateViewModel(app)
         store.put("first", model)
         try {
-            model.selectRoot(Page.PAUSE)
             model.selectApp("com.example.target", true)
-            val global = AppFocusRule(confirmDelaySeconds = 2, sessionRetentionSeconds = 40)
-            val own = AppFocusRule(skipDelaySeconds = 9)
+            val global = AppFocusRule(confirmDelaySeconds = 2.0, sessionRetentionSeconds = 40.0)
+            val own = AppFocusRule(skipDelaySeconds = 9.0)
             model.saveRule(null, global)
             assertEquals(global, model.uiState.value.ruleFor("com.example.target"))
             model.saveRule("com.example.target", own)
@@ -36,9 +34,8 @@ class PurposeGateViewModelTest {
             assertEquals(.6f, model.uiState.value.alpha)
             assertEquals(listOf(3, 12), model.uiState.value.timerPresets)
 
-            val recreated = PurposeGateViewModel(app, SavedStateHandle(mapOf("selected_root" to Page.PAUSE.name)))
+            val recreated = PurposeGateViewModel(app)
             store.put("second", recreated)
-            assertEquals(Page.PAUSE.name, recreated.selectedRoot.value)
             assertEquals(global, recreated.uiState.value.ruleFor("com.example.target"))
             assertEquals(listOf("回复消息"), recreated.uiState.value.purposePresets)
             assertTrue("Selection persists through recreation", "com.example.target" in recreated.uiState.value.selected)

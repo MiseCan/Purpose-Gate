@@ -7,22 +7,27 @@ package com.purposegate
 
 /** Shared Material 3 Expressive components for the app and its child pages. */
 
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -32,26 +37,32 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ListItemColors
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -69,6 +80,7 @@ internal fun ExpressiveButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    interactionSource: androidx.compose.foundation.interaction.MutableInteractionSource? = null,
     content: @Composable RowScope.() -> Unit
 ) {
     val height = ButtonDefaults.MediumContainerHeight
@@ -76,6 +88,7 @@ internal fun ExpressiveButton(
         onClick = onClick,
         modifier = modifier.heightIn(min = height),
         enabled = enabled,
+        interactionSource = interactionSource,
         shapes = ButtonDefaults.shapesFor(height),
         contentPadding = ButtonDefaults.contentPaddingFor(height)
     ) {
@@ -140,95 +153,203 @@ internal fun ExpressiveIconButton(
 }
 
 @Composable
-internal fun SectionHeader(title: String, subtitle: String) {
+internal fun DashboardCardTitle(
+    title: String,
+    modifier: Modifier = Modifier,
+    dense: Boolean = false,
+    leadingContent: @Composable () -> Unit,
+    trailingContent: @Composable () -> Unit = {}
+) {
+    val titleHeight = with(LocalDensity.current) { 24.sp.toDp() }
+    Row(
+        modifier.fillMaxWidth().heightIn(min = titleHeight),
+        horizontalArrangement = Arrangement.spacedBy(if (dense) 6.dp else 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        leadingContent()
+        Text(
+            title,
+            modifier = Modifier.weight(1f).semantics { heading() },
+            style = if (dense) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+            maxLines = if (dense) 1 else 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        trailingContent()
+    }
+}
+
+@Composable
+internal fun SectionHeader(title: String, subtitle: String? = null) {
     Column(
         modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
+}
+
+@Composable
+internal fun preferenceRowColors() = ListItemDefaults.segmentedColors(
+    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+)
+
+@Composable
+internal fun PreferenceRow(
+    title: String,
+    onClick: () -> Unit,
+    leadingContent: @Composable () -> Unit,
+    supportingContent: (@Composable () -> Unit)? = null,
+    trailingContent: @Composable () -> Unit = { Symbol(Symbols.ChevronRight) },
+    enabled: Boolean = true,
+    index: Int = 0,
+    count: Int = 1,
+    colors: ListItemColors = preferenceRowColors()
+) {
+    SegmentedListItem(
+        onClick = onClick,
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        colors = colors,
+        modifier = Modifier.fillMaxWidth(),
+        enabled = enabled,
+        verticalAlignment = Alignment.CenterVertically,
+        leadingContent = leadingContent,
+        supportingContent = supportingContent,
+        trailingContent = trailingContent
+    ) { Text(title) }
 }
 
 @Composable
 internal fun EntryCard(
     codePoint: Int,
     title: String,
-    subtitle: String,
+    subtitle: String?,
     onClick: () -> Unit,
     badgeCount: Int? = null,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow
+    index: Int = 0,
+    count: Int = 1,
+    enabled: Boolean = true
 ) {
-    val contentColor = when (containerColor) {
-        MaterialTheme.colorScheme.tertiaryContainer -> MaterialTheme.colorScheme.onTertiaryContainer
-        MaterialTheme.colorScheme.errorContainer -> MaterialTheme.colorScheme.onErrorContainer
-        else -> MaterialTheme.colorScheme.onSurface
-    }
-    Card(
+    PreferenceRow(
+        title = title,
         onClick = onClick,
+        leadingContent = {
+            if (badgeCount == null) SymbolBadge(codePoint, Modifier.alpha(if (enabled) 1f else .38f))
+            else BadgedBox(badge = { Badge { Text(badgeCount.toString()) } }) {
+                SymbolBadge(codePoint, Modifier.alpha(if (enabled) 1f else .38f))
+            }
+        },
+        supportingContent = subtitle?.let { { Text(it) } },
+        enabled = enabled,
+        index = index,
+        count = count
+    )
+}
+
+@Composable
+internal fun OptionRow(
+    codePoint: Int,
+    title: String,
+    value: String,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+    index: Int = 0,
+    count: Int = 1
+) {
+    PreferenceRow(
+        title = title,
+        onClick = onClick,
+        leadingContent = { SymbolBadge(codePoint, Modifier.alpha(if (enabled) 1f else .38f)) },
+        supportingContent = subtitle?.let { { Text(it) } },
+        trailingContent = {
+            Text(value, color = if (enabled) MaterialTheme.colorScheme.primary else Color.Unspecified)
+        },
+        enabled = enabled,
+        index = index,
+        count = count
+    )
+}
+
+@Composable
+internal fun ChoiceListRow(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    index: Int,
+    count: Int,
+    enabled: Boolean = true,
+    leadingContent: (@Composable () -> Unit)? = null
+) {
+    SegmentedListItem(
+        selected = selected,
+        onClick = onClick,
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        colors = preferenceRowColors(),
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = containerColor, contentColor = contentColor)
-    ) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 88.dp).padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            if (badgeCount == null) {
-                SymbolBadge(codePoint)
-            } else {
-                BadgedBox(badge = { Badge { Text(badgeCount.toString()) } }) {
-                    SymbolBadge(codePoint)
-                }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = contentColor.copy(alpha = 0.76f))
-            }
-            Symbol(Symbols.ChevronRight, contentDescription = null, tint = contentColor.copy(alpha = 0.72f))
-        }
-    }
+        enabled = enabled,
+        leadingContent = leadingContent,
+        trailingContent = { RadioButton(selected, onClick = null, enabled = enabled) }
+    ) { Text(title) }
 }
 
 @Composable
 internal fun SwitchRow(
     codePoint: Int,
     title: String,
-    subtitle: String,
+    subtitle: String?,
     checked: Boolean,
     enabled: Boolean = true,
+    index: Int = 0,
+    count: Int = 1,
+    highlightCheckedRow: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = if (checked) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
-    ) {
-        Row(
-            Modifier.fillMaxWidth()
-                .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
-                .heightIn(min = 88.dp)
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            SymbolBadge(codePoint, size = 40.dp, iconSize = 22.sp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    SwitchRow(title, subtitle, checked, { SymbolBadge(codePoint, Modifier.alpha(if (enabled) 1f else .38f)) }, enabled, index, count,
+        highlightCheckedRow, onCheckedChange = onCheckedChange)
+}
+
+@Composable
+internal fun SwitchRow(
+    title: String,
+    subtitle: String?,
+    checked: Boolean,
+    leadingContent: @Composable () -> Unit,
+    enabled: Boolean = true,
+    index: Int = 0,
+    count: Int = 1,
+    highlightCheckedRow: Boolean = true,
+    modifier: Modifier = Modifier,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val rowShapes = ListItemDefaults.segmentedShapes(index, count)
+    val rowColors = preferenceRowColors()
+    SegmentedListItem(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        shapes = if (highlightCheckedRow) rowShapes else rowShapes.copy(selectedShape = rowShapes.shape),
+        colors = if (highlightCheckedRow) rowColors else rowColors.copy(
+            selectedContainerColor = rowColors.containerColor,
+            selectedContentColor = rowColors.contentColor,
+            selectedLeadingContentColor = rowColors.leadingContentColor,
+            selectedSupportingContentColor = rowColors.supportingContentColor,
+            selectedTrailingContentColor = rowColors.trailingContentColor
+        ),
+        modifier = modifier.fillMaxWidth().semantics { role = Role.Switch },
+        enabled = enabled,
+        verticalAlignment = Alignment.CenterVertically,
+        leadingContent = leadingContent,
+        supportingContent = subtitle?.let { { Text(it) } },
+        trailingContent = {
             Switch(
                 checked = checked,
                 enabled = enabled,
                 onCheckedChange = null,
-                thumbContent = if (checked) {
-                    { Symbol(Symbols.Check, contentDescription = null, size = 16.sp) }
-                } else null
+                thumbContent = { Symbol(if (checked) Symbols.Check else Symbols.Close, size = 16.sp) }
             )
         }
-    }
+    ) { Text(title) }
 }
 
 @Composable
@@ -300,74 +421,101 @@ internal fun StatusCard(title: String, detail: String, ok: Boolean, okText: Stri
 }
 
 @Composable
-internal fun SliderCard(
-    codePoint: Int,
-    title: String,
-    valueText: String,
-    supporting: String,
-    value: Float,
-    valueRange: ClosedFloatingPointRange<Float>,
-    steps: Int,
-    onValueChange: (Float) -> Unit
+internal fun ConnectedChoiceButtons(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    optionIcon: (@Composable (Int) -> Unit)? = null,
+    centered: Boolean = false,
 ) {
-    val sliderState = remember(steps, valueRange) {
-        SliderState(value = value, steps = steps, trackRange = valueRange)
-    }
-    val interactionSource = remember { MutableInteractionSource() }
-    SideEffect { sliderState.value = value }
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    Row(
+        modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(
+            ButtonGroupDefaults.ConnectedSpaceBetween,
+            if (centered) Alignment.CenterHorizontally else Alignment.Start
+        )
     ) {
-        Column(
-            Modifier.fillMaxWidth().padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+        labels.forEachIndexed { index, label ->
+            ToggleButton(
+                checked = selectedIndex == index,
+                onCheckedChange = { onSelect(index) },
+                enabled = enabled,
+                contentPadding = if (optionIcon == null) ToggleButtonDefaults.contentPaddingFor(ToggleButtonDefaults.size)
+                    else PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                shapes = when (index) {
+                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    labels.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                },
+                modifier = Modifier.heightIn(min = 52.dp)
+                    .then(if (optionIcon != null) Modifier.widthIn(min = 48.dp) else Modifier)
+                    .semantics { role = Role.RadioButton }
             ) {
-                SymbolBadge(codePoint, size = 40.dp, iconSize = 22.sp)
-                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                ) {
-                    Text(valueText, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                if (optionIcon == null) {
+                    Text(label, style = MaterialTheme.typography.labelLarge)
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        optionIcon(index)
+                        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
                 }
             }
-            Text(supporting, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Slider(
-                state = sliderState,
-                onValueChange = {
-                    sliderState.value = it
-                    onValueChange(it)
-                },
-                interactionSource = interactionSource,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
-                    contentDescription = title
-                    stateDescription = valueText
-                },
-                thumb = {
-                    SliderDefaults.Thumb(
-                        interactionSource = interactionSource,
-                        isVertical = false,
-                        thumbSize = DpSize(4.dp, 44.dp)
-                    )
-                },
-                track = { state ->
-                    SliderDefaults.Track(
-                        sliderState = state,
-                        trackCornerSize = 8.dp,
-                        modifier = Modifier.height(16.dp),
-                        thumbTrackGapSize = 6.dp,
-                        trackInsideCornerSize = 2.dp
-                    )
-                }
-            )
         }
     }
+}
+
+@Composable
+internal fun FeatureLogicCard(details: String) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    )) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            DashboardCardTitle("使用逻辑", leadingContent = { Symbol(Symbols.Insights) })
+            Text(details, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun StepSliderRow(
+    title: String,
+    options: List<Int>,
+    value: Int,
+    enabled: Boolean,
+    unit: String = "秒",
+    index: Int = 0,
+    count: Int = 1,
+    formatValue: (Int) -> String = Int::toString,
+    onValueChange: (Int) -> Unit
+) {
+    val slider = remember(value, options) {
+        SliderState(
+            value = options.indexOf(value).toFloat(),
+            steps = options.size - 2,
+            trackRange = 0f..options.lastIndex.toFloat()
+        )
+    }
+    val selected = formatValue(options[slider.value.roundToInt()])
+    SegmentedListItem(
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        colors = preferenceRowColors(),
+        enabled = enabled,
+        supportingContent = {
+            Column {
+                Text("$selected $unit", color = if (enabled) MaterialTheme.colorScheme.primary else Color.Unspecified)
+                Slider(
+                    state = slider,
+                    modifier = Modifier.fillMaxWidth().semantics { stateDescription = "$selected $unit" },
+                    enabled = enabled,
+                    onValueChange = { slider.value = it },
+                    onValueChangeFinished = { onValueChange(options[slider.value.roundToInt()]) }
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    options.forEach { Text(formatValue(it), style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+        }
+    ) { Text(title) }
 }

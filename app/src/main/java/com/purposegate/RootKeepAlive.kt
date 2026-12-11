@@ -9,18 +9,9 @@ internal object RootKeepAlive {
     private const val SCRIPT = "/data/adb/service.d/purposegate-keepalive.sh"
     private const val SERVICE = "com.purposegate/com.purposegate.PurposeAccessibilityService"
 
-    fun configure(enabled: Boolean): Boolean = runCatching {
-        val command = if (enabled) enableCommand() else
-            "test \"\$(id -u)\" = 0 && rm -f '$SCRIPT'"
-        val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-        try {
-            process.outputStream.close()
-            process.waitFor(45, TimeUnit.SECONDS) && process.exitValue() == 0
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
-            process.inputStream.close()
-        }
-    }.getOrDefault(false)
+    fun configure(enabled: Boolean): Boolean = runRootCommand(
+        if (enabled) enableCommand() else "test \"\$(id -u)\" = 0 && rm -f '$SCRIPT'"
+    )
 
     private fun enableCommand(): String {
         val generation = UUID.randomUUID().toString()
@@ -80,3 +71,17 @@ internal object RootKeepAlive {
         """.trimIndent().replace('§', '$')
     }
 }
+
+internal fun runRootCommand(command: String, timeoutSeconds: Long = 45): Boolean = runCatching {
+    val process = ProcessBuilder("su", "-c", command)
+        .redirectErrorStream(true)
+        .redirectOutput(java.io.File("/dev/null"))
+        .start()
+    try {
+        process.outputStream.close()
+        process.waitFor(timeoutSeconds, TimeUnit.SECONDS) && process.exitValue() == 0
+    } finally {
+        if (process.isAlive) process.destroyForcibly()
+        process.inputStream.close()
+    }
+}.getOrDefault(false)

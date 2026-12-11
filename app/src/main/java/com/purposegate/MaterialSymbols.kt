@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -15,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
@@ -34,11 +36,19 @@ private val MaterialSymbols = FontFamily(Font(R.font.material_symbols_rounded))
 
 /** Material Symbols 码点，取自官方 MaterialSymbolsRounded.codepoints。 */
 object Symbols {
+    const val Work = 0xE8F9
+    const val SportsEsports = 0xEA28
+    const val DirectionsBus = 0xE530
     const val Timer = 0xE425
     const val Flag = 0xF0C6
     const val Label = 0xE893
     const val Apps = 0xE5C3
+    const val AccountBalance = 0xE84F
     const val Tune = 0xE429
+    const val Style = 0xE41D
+    const val DesignServices = 0xF10A
+    const val MenuOpen = 0xE9BD
+    const val PictureInPictureAlt = 0xE911
     const val Search = 0xEF7A
     const val Close = 0xE5CD
     const val Check = 0xE668
@@ -91,6 +101,23 @@ fun Symbol(
     size: TextUnit = 24.sp,
     tint: Color = LocalContentColor.current
 ) {
+    val vector = when (codePoint) {
+        Symbols.AccountBalance -> R.drawable.ic_account_balance
+        Symbols.Work -> R.drawable.ic_activity_work
+        Symbols.SportsEsports -> R.drawable.ic_activity_sports_esports
+        Symbols.DirectionsBus -> R.drawable.ic_activity_directions_bus
+        Symbols.Style -> R.drawable.ic_preference_style
+        Symbols.DesignServices -> R.drawable.ic_preference_design_services
+        Symbols.MenuOpen -> R.drawable.ic_preference_menu_open
+        Symbols.PictureInPictureAlt -> R.drawable.ic_preference_picture_in_picture_alt
+        else -> null
+    }
+    if (vector != null) {
+        val iconSize = with(LocalDensity.current) { size.toDp() }
+        Icon(painterResource(vector), contentDescription, modifier.size(iconSize), tint = tint)
+        return
+    }
+
     val side = with(LocalDensity.current) { size.toDp() }
     // Material Symbols 的字形在自身 em 框里偏下（实测笔画中心比容器中心低约 9% 字号高度），
     // 这里按字号等比补偿，让笔画中心落在容器中心；比例与字号无关，所以各种尺寸都适用。

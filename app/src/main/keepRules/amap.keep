@@ -1,0 +1,8 @@
+# AMap Android map and search SDK
+-keep class com.amap.api.maps.** { *; }
+-keep class com.autonavi.** { *; }
+-keep class com.amap.api.trace.** { *; }
+-keep class com.amap.api.services.** { *; }
+
+# Optional satellite locator in the bundled location SDK. Activity uses Android location.
+-dontwarn com.amap.ams.gnss.GnssSoftLocator

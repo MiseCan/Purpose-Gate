@@ -8,10 +8,8 @@ app/src/main/java/com/purposegate/
   OverlayUi.kt                     悬浮层里的停顿弹窗 / 悬浮条界面（含各按钮门禁）
   ForegroundTracking.kt            前台应用窗口选择与离开复核
   MainActivity.kt                  应用入口
-  AppNavigation.kt                Miuix NavDisplay、横滑/预测返回、固定底栏
-  PageMotion.kt                   子页面 Miuix 公共时序参数（定向验证使用）
-  PurposeNavigator.kt              Miuix 返回栈、稳定页面身份与保存恢复
-  AppNavigationState.kt           同级主页面与子页返回栈
+  AppNavigation.kt                Activity 共用的 Compose 页面宿主与 ViewModel 生命周期
+  PageActivity.kt                 设置和全屏子页宿主，使用 Android Activity 栈与系统转场
   FadingContent.kt                淡出后移除旧控件树，当前页面直接接收操作
   AppData.kt                       页面枚举、应用清单、权限与偏好访问
   UiComponents.kt                  复用的 Material 3 组件
@@ -48,13 +46,17 @@ app/src/main/java/com/purposegate/
 
 ## 页面布局
 
-应用页面直接使用 AndroidX Compose Material 3 的 `Scaffold` 和官方标题栏组件，使用组件提供的尺寸、字体、滚动行为和系统栏边距。看板与专注使用 `MediumTopAppBar`，子页面使用 `TopAppBar`。不要自行实现标题栏。
+页面共用基于 Material 3 TopAppBar 的透明悬浮标题栏。标题随列表滚动连续收起，操作按钮固定在顶部，按内容重叠距离显示渐变遮罩。页面使用官方 Scaffold，标题栏高度由列表的 contentPadding 预留。
+
+## 权限入口
+
+系统授权及跳转系统设置统一放在「管控状态与权限」。功能页只控制功能本身，缺少权限时提示或链接到该页。
 
 ## 构建与安装
 
 常规构建使用 `assembleDebug`，产出未裁剪的全量包。推送手机时使用 `assembleDevice`，启用 R8 裁剪代码和资源，并沿用 Debug 签名以覆盖已安装的调试版。
 
-功能改动构建通过后，默认构建 `assembleDevice` 并覆盖安装到已连接的手机。仅在用户明确要求不安装时跳过；手机未连接时保留裁剪包并告知安装状态。
+功能改动构建通过后，默认构建 `assembleDevice` 并覆盖安装到已连接的手机。用户明确要求不安装时跳过；手机未连接时保留裁剪包并告知状态。只有用户明确要求发布版时才执行 `assembleRelease` 或 `bundleRelease`。
 
 ```powershell
 $env:JAVA_HOME='C:\Users\erqi0\.jdks\openjdk-27'

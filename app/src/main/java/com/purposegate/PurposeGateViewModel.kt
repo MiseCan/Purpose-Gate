@@ -2,12 +2,15 @@ package com.purposegate
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import java.time.LocalDate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
@@ -18,12 +21,10 @@ internal data class PurposeGateUiState(
     val apps: List<InstalledApp>? = null,
     val appsError: Boolean = false,
     val selected: Set<String> = emptySet(),
-    val modes: Set<String> = emptySet(),
-    val usage: Map<String, Long> = emptyMap(),
-    val appVisitStats: Map<String, AppVisitStats> = emptyMap(),
-    val pauses: Int = 0,
-    val walkaways: Int = 0,
+    val appUsageHistory: Map<String, AppUsageHistory> = emptyMap(),
     val serviceEnabled: Boolean = false,
+    val strictExitEnabled: Boolean = false,
+    val strictExitBusy: Boolean = false,
     val rootKeepAliveEnabled: Boolean = false,
     val rootKeepAliveBusy: Boolean = false,
     val usageAccess: Boolean = false,
@@ -34,38 +35,65 @@ internal data class PurposeGateUiState(
     val scale: Float = 1f,
     val timerPresets: List<Int> = emptyList(),
     val purposePresets: List<String> = emptyList(),
-    val bedtimeConfirmationDate: LocalDate? = null,
     val bedtimeToday: LocalDate = LocalDate.now(),
     val bedtimePending: Boolean = false,
-    val bedtimeDays: List<Int> = emptyList()
+    val bedtimeDays: List<Int> = emptyList(),
+    val bedtimeConfirmations: Set<String> = emptySet(),
+    val bedtimeFailures: Set<String> = emptySet()
 ) {
     fun ruleFor(pkg: String) = rules[pkg] ?: globalRule
 }
 
-/** Activity-scoped state survives page changes and configuration changes. */
+/** Activity-scoped state survives configuration changes and reads shared preferences on resume. */
 internal class PurposeGateViewModel(
-    application: Application,
-    private val savedState: SavedStateHandle
+    application: Application
 ) : AndroidViewModel(application) {
     private val repository = PurposeGateRepository(application)
     private val mutableUiState = MutableStateFlow(repository.snapshot(PurposeGateUiState()))
     val uiState = mutableUiState.asStateFlow()
-    val selectedRoot = savedState.getStateFlow("selected_root", Page.HOME.name)
     private var loadJob: Job? = null
+    private val usageReload = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     init {
         viewModelScope.launch {
-            mutableUiState.subscriptionCount.collectLatest { subscribers ->
-                if (subscribers > 0) repository.changes.collect { refresh() }
+            mutableUiState.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
+                if (visible) repository.changes.collect { refresh() }
+            }
+        }
+        viewModelScope.launch {
+            mutableUiState.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
+                if (visible) merge(repository.usageChanges, usageReload).collectLatest {
+                    val selection = repository.selectedPackages()
+                    val day = LocalDate.now()
+                    val history = withContext(Dispatchers.IO) { repository.loadHistories(selection, day) }
+                    if (LocalDate.now() == day) {
+                        mutableUiState.update { state ->
+                            if (state.selected == selection) state.copy(appUsageHistory = history) else state
+                        }
+                    }
+                }
             }
         }
     }
 
-    fun selectRoot(page: Page) {
-        savedState["selected_root"] = if (page == Page.PAUSE) Page.PAUSE.name else Page.HOME.name
+    suspend fun loadDashboardUsage() = withContext(Dispatchers.IO) { repository.loadDashboardUsage() }
+
+    fun refresh() {
+        val previousDay = mutableUiState.value.bedtimeToday
+        mutableUiState.update(repository::snapshot)
+        if (mutableUiState.value.bedtimeToday != previousDay) usageReload.tryEmit(Unit)
     }
 
-    fun refresh() { mutableUiState.update(repository::snapshot) }
+    fun setStrictExit(enabled: Boolean, onResult: (Boolean) -> Unit) {
+        if (mutableUiState.value.strictExitBusy) return
+        mutableUiState.update { it.copy(strictExitBusy = true) }
+        viewModelScope.launch {
+            val success = !enabled || withContext(Dispatchers.IO) { StrictTaskExit.isSupported() }
+            if (success) repository.saveStrictExit(enabled)
+            mutableUiState.update { repository.snapshot(it).copy(strictExitBusy = false) }
+            onResult(success)
+        }
+    }
 
     fun setRootKeepAlive(enabled: Boolean, onResult: (Boolean) -> Unit) {
         if (mutableUiState.value.rootKeepAliveBusy) return
@@ -93,16 +121,9 @@ internal class PurposeGateViewModel(
 
     private inline fun change(action: () -> Unit) { action(); refresh() }
     fun selectApp(pkg: String, selected: Boolean) = change { repository.selectApp(pkg, selected) }
-    fun setMode(mode: String, enabled: Boolean) = change { repository.setMode(mode, enabled) }
     fun saveRule(pkg: String?, rule: AppFocusRule?) = change { repository.saveRule(pkg, rule) }
     fun saveAlpha(value: Float) = change { repository.saveAlpha(value) }
     fun saveScale(value: Float) = change { repository.saveScale(value) }
     fun saveTimers(values: List<Int>) = change { repository.saveTimers(values) }
     fun savePurposes(values: List<String>) = change { repository.savePurposes(values) }
-
-    fun confirmBedtime(date: LocalDate): Boolean {
-        val confirmed = repository.confirmBedtime(date)
-        refresh()
-        return confirmed
-    }
 }

@@ -2,108 +2,109 @@
 
 package com.purposegate
 
-import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.RangeSliderState
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.foundation.layout.Column
+import kotlin.math.roundToInt
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
+
+private val BedtimeTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
+internal const val MinutesPerDay = 24 * 60
+
+internal fun timeAtMinute(minute: Int): LocalTime =
+    LocalTime.ofSecondOfDay((minute % MinutesPerDay) * 60L)
+
+private fun timeRangeLabel(minute: Int): String =
+    (if (minute >= MinutesPerDay) "次日 " else "") + timeAtMinute(minute).format(BedtimeTimeFormat)
 
 @Composable
-internal fun BedtimeReminderPage(onBack: () -> Unit) {
-    val context = LocalContext.current
-    var enabled by remember { mutableStateOf(PurposeGateStore.bedtimeEnabled(context)) }
-    var canNotify by remember { mutableStateOf(BedtimeReminder.notificationsEnabled(context)) }
-    var exact by remember { mutableStateOf(BedtimeReminder.canScheduleExactly(context)) }
-    var usageAccess by remember { mutableStateOf(hasUsageStatsAccess(context)) }
-    LifecycleResumeEffect(context) {
-        canNotify = BedtimeReminder.notificationsEnabled(context)
-        exact = BedtimeReminder.canScheduleExactly(context)
-        usageAccess = hasUsageStatsAccess(context)
-        onPauseOrDispose { }
+internal fun TimeRangeRow(
+    title: String,
+    start: Int,
+    end: Int,
+    track: IntRange,
+    stepMinutes: Int,
+    index: Int,
+    count: Int,
+    sameDay: Boolean = false,
+    enabled: Boolean = true,
+    onChange: (LocalTime, LocalTime) -> Unit
+) {
+    val inRange = start in track && end in track && start < end
+    val stepCount = (track.last - track.first + stepMinutes - 1) / stepMinutes
+    val lastTick = track.first + stepCount * stepMinutes
+    fun limit(minute: Float) = minute.roundToInt().coerceAtMost(track.last)
+    fun label(minute: Int) = if (sameDay && minute == MinutesPerDay) "24:00" else timeRangeLabel(minute)
+    val initialStart = if (inRange) start.toFloat() else track.first.toFloat()
+    val initialEnd = if (inRange && end < track.last) end.toFloat() else lastTick.toFloat()
+    val slider = remember(start, end, track, stepMinutes) {
+        RangeSliderState(
+            startValue = initialStart,
+            endValue = initialEnd,
+            steps = stepCount - 1,
+            trackRange = track.first.toFloat()..lastTick.toFloat()
+        )
     }
-
-    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = MaterialTheme.colorScheme.surface,
-        topBar = {
-            TopAppBar(
-                title = { Text("睡前提醒") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                scrollBehavior = scrollBehavior
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
-            contentPadding = contentPadding,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            item {
-                SwitchRow(Symbols.Timer, "每天提醒", "每天 00:00 提醒把手机留在床外", enabled) {
-                    enabled = it
-                    PurposeGateStore.setBedtimeEnabled(context, it)
-                    if (it) {
-                        BedtimeReminder.createChannel(context)
-                        requestNotificationPermission(context)
-                    }
-                    BedtimeReminder.reschedule(context)
-                }
-            }
-            item {
+    var invalid by remember(start, end, track, stepMinutes) { mutableStateOf(false) }
+    SegmentedListItem(
+        shapes = ListItemDefaults.segmentedShapes(index, count),
+        colors = preferenceRowColors(),
+        modifier = Modifier.fillMaxWidth(),
+        enabled = enabled,
+        supportingContent = {
+            Column {
                 Text(
-                    "00:00–00:30 可在看板手动确认。若未确认，且系统记录显示 00:30–06:00 手机一直未使用，则自动记入月历。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    label(limit(slider.startValue)) + " – " +
+                        label(limit(slider.endValue)),
+                    color = if (enabled) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Unspecified
                 )
-            }
-            if (enabled && !usageAccess) {
-                item {
-                    EntryCard(Symbols.VerifiedUser, "允许使用情况访问", "自动确认需要读取系统的夜间使用记录", onClick = {
-                        context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                    })
+                RangeSlider(
+                    state = slider,
+                    enabled = enabled,
+                    onValueChange = { selection ->
+                        invalid = false
+                        slider.startValue = selection.start
+                        slider.endValue = selection.endInclusive
+                    },
+                    onValueChangeFinished = {
+                        val selectedStart = limit(slider.startValue)
+                        val selectedEnd = limit(slider.endValue)
+                        if (selectedStart >= selectedEnd) {
+                            invalid = true
+                            slider.startValue = minOf(initialStart, slider.endValue)
+                            slider.endValue = initialEnd
+                            slider.startValue = initialStart
+                        } else {
+                            onChange(timeAtMinute(selectedStart), timeAtMinute(selectedEnd))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(label(track.first))
+                    Text(label(track.last))
                 }
-            }
-            if (enabled && !canNotify) {
-                item {
-                    EntryCard(Symbols.VerifiedUser, "允许睡前通知", "在系统设置中开启通知", onClick = {
-                        BedtimeReminder.createChannel(context)
-                        context.openNotificationSettings()
-                    })
+                if (!inRange) {
+                    Text(
+                        "当前仍使用原时段 ${timeRangeLabel(start)}–${timeRangeLabel(end)}，拖动滑块后更新。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
-            }
-            if (enabled && !exact) {
-                item {
-                    EntryCard(Symbols.Timer, "允许准时提醒", "未授权时，提醒可能会延迟", onClick = {
-                        context.startActivity(Intent(
-                            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + context.packageName)
-                        ))
-                    })
+                if (invalid) {
+                    Text("结束时间须晚于开始时间", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
-    }
-
+    ) { Text(title) }
 }

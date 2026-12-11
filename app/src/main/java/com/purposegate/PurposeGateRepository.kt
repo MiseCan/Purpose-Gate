@@ -8,21 +8,36 @@ import java.time.ZonedDateTime
 /** UI data access; persistence and service notifications stay in PurposeGateStore. */
 internal class PurposeGateRepository(context: Context) {
     private val context = context.applicationContext
-    val changes get() = PurposeGateStore.observeChanges(context)
+    val changes get() = PurposeGateStore.observeChanges(context) { key ->
+        key in viewModelSettings || key.startsWith("focus_rule_") || key.startsWith("bedtime_") ||
+            key.startsWith("sleep_")
+    }
+
+    val usageChanges get() = PurposeGateStore.observeChanges(context) { key ->
+        key == "selected_packages" || key.startsWith("history_") ||
+            key.startsWith("focus_day") || key.startsWith("focus_used_") ||
+            key == "usage_history_start_day" || key == UsageSessionCleanupCutoff
+    }
+
+    fun selectedPackages() = PurposeGateStore.selectedPackages(context)
+
+    fun loadHistories(packages: Set<String>, day: java.time.LocalDate) =
+        PurposeGateStore.appUsageHistories(context, packages, day)
 
     fun snapshot(previous: PurposeGateUiState): PurposeGateUiState {
         val selected = PurposeGateStore.selectedPackages(context)
         val now = ZonedDateTime.now()
         val month = YearMonth.from(now)
         val confirmations = PurposeGateStore.bedtimeConfirmations(context)
+        val schedule = PurposeGateStore.bedtimeSchedule(context)
+        val today = now.toLocalDate()
+        val start = schedule.startDate(today).atTime(schedule.start).atZone(now.zone)
+        val end = today.atTime(schedule.end).atZone(now.zone)
+        val enabledSince = PurposeGateStore.bedtimeEnabledSince(context)
         return previous.copy(
             selected = selected,
-            modes = PurposeGateStore.modes(context),
-            usage = selected.associateWith { PurposeGateStore.focusUsageMs(context, it) },
-            appVisitStats = selected.associateWith { PurposeGateStore.appVisitStats(context, it) },
-            pauses = PurposeGateStore.focusCount(context, "pauses"),
-            walkaways = PurposeGateStore.focusCount(context, "walkaways"),
             serviceEnabled = isAccessibilityServiceEnabled(context),
+            strictExitEnabled = PurposeGateStore.strictExitEnabled(context),
             rootKeepAliveEnabled = PurposeGateStore.rootKeepAliveEnabled(context),
             usageAccess = hasUsageStatsAccess(context),
             globalRule = PurposeGateStore.globalFocusRule(context),
@@ -32,34 +47,36 @@ internal class PurposeGateRepository(context: Context) {
             scale = PurposeGateStore.overlayScale(context),
             timerPresets = PurposeGateStore.timerPresets(context),
             purposePresets = PurposeGateStore.purposePresets(context),
-            bedtimeConfirmationDate = openBedtimeDate(now)?.takeUnless { it.toString() in confirmations },
             bedtimeToday = now.toLocalDate(),
-            bedtimePending = PurposeGateStore.bedtimeEnabled(context) && now.toLocalTime().isBefore(BEDTIME_CHECK_AT),
-            bedtimeDays = (1..month.lengthOfMonth()).filter { month.atDay(it).toString() in confirmations }
+            bedtimePending = enabledSince != null && enabledSince <= start.toInstant().toEpochMilli() &&
+                !now.isBefore(start) && now.isBefore(end),
+            bedtimeDays = (1..month.lengthOfMonth()).filter { month.atDay(it).toString() in confirmations },
+            bedtimeConfirmations = confirmations,
+            bedtimeFailures = PurposeGateStore.bedtimeFailures(context)
         )
     }
 
-    private fun openBedtimeDate(now: ZonedDateTime): LocalDate? =
-        if (PurposeGateStore.bedtimeEnabled(context)) {
-            bedtimeConfirmationDate(now)
-        } else null
-
-    fun confirmBedtime(date: LocalDate): Boolean =
-        openBedtimeDate(ZonedDateTime.now()) == date && PurposeGateStore.confirmBedtime(context, date)
-
     fun refreshBedtime() {
-        if (!PurposeGateStore.bedtimeEnabled(context)) return
+        if (!SleepCapsule.enabled(context)) return
         BedtimeReminder.reschedule(context)
         BedtimeCheck.settle(context)
     }
 
-    fun loadApps() = loadInstalledApps(context)
+    fun loadDashboardUsage(): DashboardUsage {
+        val today = java.time.LocalDate.now()
+        val live = dashboardSystemUsage(context, System.currentTimeMillis())
+        val restored = PurposeBackupData.restoredSystemUsage(context)
+        val history = restored.filterKeys { it < today && !it.isBefore(today.minusDays(7)) }
+        return DashboardUsage(live.today ?: restored[today], history + live.previousDays)
+    }
+
+    fun loadApps() = AppPickerCache.load(context, AppPickerCache.ListType.LAUNCHER)
+    fun saveStrictExit(enabled: Boolean) = PurposeGateStore.setStrictExitEnabled(context, enabled)
+
     fun saveRootKeepAlive(enabled: Boolean) = PurposeGateStore.setRootKeepAliveEnabled(context, enabled)
     fun rootKeepAliveNeedsUpdate() = PurposeGateStore.rootKeepAliveNeedsUpdate(context)
     fun selectApp(pkg: String, selected: Boolean) = PurposeGateStore.setSelectedPackages(
         context, PurposeGateStore.selectedPackages(context).setMembership(pkg, selected))
-    fun setMode(mode: String, enabled: Boolean) = PurposeGateStore.setModes(
-        context, PurposeGateStore.modes(context).setMembership(mode, enabled))
     fun saveRule(pkg: String?, rule: AppFocusRule?) {
         when {
             pkg == null -> PurposeGateStore.setGlobalFocusRule(context, requireNotNull(rule))
@@ -72,3 +89,8 @@ internal class PurposeGateRepository(context: Context) {
     fun saveTimers(values: List<Int>) = PurposeGateStore.setTimerPresets(context, values)
     fun savePurposes(values: List<String>) = PurposeGateStore.setPurposePresets(context, values)
 }
+
+private val viewModelSettings = setOf(
+    "selected_packages", "global_focus_rule", "strict_task_exit", "root_keep_alive",
+    "overlay_alpha", "overlay_scale", "timer_presets", "purpose_presets"
+)

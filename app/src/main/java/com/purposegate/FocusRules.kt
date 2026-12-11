@@ -1,36 +1,27 @@
 package com.purposegate
 
+import kotlin.math.roundToLong
+
+internal const val DEFAULT_ENTRY_PROMPT_DELAY_SECONDS = 60.0
+internal const val MAX_ENTRY_PROMPT_DELAY_SECONDS = 3600
+
 /** Shared defaults and per-app overrides have the same rule shape. */
 data class AppFocusRule(
-    val confirmDelaySeconds: Int = 3,
-    val skipDelaySeconds: Int = 6,
-    val cooldownSeconds: Int = 0,
+    val confirmDelaySeconds: Double = 3.0,
+    val skipDelaySeconds: Double = 6.0,
     val allowSkip: Boolean = true,
-    val sessionRetentionSeconds: Int = 30
+    val sessionRetentionSeconds: Double = 30.0,
+    val entryPromptDelaySeconds: Double = DEFAULT_ENTRY_PROMPT_DELAY_SECONDS
 )
 
-internal enum class FocusDecision { COOLDOWN, PROMPT }
+private val ruleSecondsPattern = Regex("""(?:[0-9]{1,4}(?:\.[0-9]?)?|\.[0-9])""")
 
-internal fun focusDecision(
-    rule: AppFocusRule,
-    now: Long,
-    cooldownUntil: Long?
-): FocusDecision = when {
-    rule.cooldownSeconds > 0 && cooldownUntil != null && now < cooldownUntil -> FocusDecision.COOLDOWN
-    else -> FocusDecision.PROMPT
+internal fun parseRuleSeconds(input: String, maxSeconds: Int): Double? {
+    val normalized = input.trim().replace(',', '.')
+    if (!ruleSecondsPattern.matches(normalized)) return null
+    return normalized.toDoubleOrNull()?.takeIf { it in 0.0..maxSeconds.toDouble() }
 }
 
-/** Cooldown starts when an actual visit ends, and keeps its original deadline. */
-internal class VisitPolicy {
-    private val cooling = mutableMapOf<String, Long>()
+internal fun Double.formatRuleSeconds(): String = toString().removeSuffix(".0")
 
-    fun leave(pkg: String, now: Long, rule: AppFocusRule) {
-        if (rule.cooldownSeconds > 0) cooling[pkg] = now + rule.cooldownSeconds * 1000L
-    }
-
-    fun decision(pkg: String, rule: AppFocusRule, now: Long) =
-        focusDecision(rule, now, cooling[pkg])
-
-    fun cooldownRemaining(pkg: String, now: Long): Long =
-        ((cooling[pkg] ?: now) - now).coerceAtLeast(0L)
-}
+internal fun Double.toRuleMillis(): Long = (this * 1_000).roundToLong()
